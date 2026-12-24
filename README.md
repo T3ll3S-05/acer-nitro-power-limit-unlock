@@ -1,11 +1,12 @@
 # Acer Nitro V15 / V16 / V16S / V17 — All AMD & Intel Variants (A31, S41/S61/S71, I31) — BIOS & EC Power Limit Unlock Guide
 
-[![Version](https://img.shields.io/github/v/release/Faxcon/acer-nitro-power-limit-unlock?style=flat-square)](https://github.com/Faxcon/acer-nitro-power-limit-unlock/releases)
+[![Version](https://img.shields.io/github/v/release/T3ll3S-05/acer-nitro-power-limit-unlock?style=flat-square)](https://github.com/T3ll3S-05/acer-nitro-power-limit-unlock/releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?style=flat-square)
-[![GitHub stars](https://img.shields.io/github/stars/Faxcon/acer-nitro-power-limit-unlock?style=flat-square)](https://github.com/Faxcon/acer-nitro-power-limit-unlock/stargazers)
-[![Downloads](https://img.shields.io/github/downloads/Faxcon/acer-nitro-power-limit-unlock/total?style=flat-square)](https://github.com/Faxcon/acer-nitro-power-limit-unlock/releases)
+[![GitHub stars](https://img.shields.io/github/stars/T3ll3S-05/acer-nitro-power-limit-unlock?style=flat-square)](https://github.com/T3ll3S-05/acer-nitro-power-limit-unlock/stargazers)
+[![Downloads](https://img.shields.io/github/downloads/T3ll3S-05/acer-nitro-power-limit-unlock/total?style=flat-square)](https://github.com/T3ll3S-05/acer-nitro-power-limit-unlock/releases)
+[![Upstream](https://img.shields.io/badge/upstream-Faxcon%2Facer--nitro--power--limit--unlock-blue?style=flat-square)](https://github.com/Faxcon/acer-nitro-power-limit-unlock)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-green?style=flat-square)](#7-license)
-[![Buy Me a Coffee](https://img.shields.io/badge/Donate-Buy%20Me%20a%20Coffee%20%E2%98%95-FFDD00?style=flat-square&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/faxcon94)
+[![Buy Me a Coffee](https://img.shields.io/badge/Donate%20(Upstream)-Buy%20Me%20a%20Coffee%20%E2%98%95-FFDD00?style=flat-square&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/faxcon94)
 
 > [!NOTE]
 > **Local Changes on Top of Upstream `v0.3.0` (`v0.3.1-fork`):**
@@ -142,7 +143,7 @@ Instead, our scripts use the signed kernel driver **[PawnIO](https://pawnio.eu)*
 > 1. Open **PowerShell as Administrator** for install/control commands below.
 > 2. Install the official signed **PawnIO** driver from [https://pawnio.eu](https://pawnio.eu) before running any fix.
 > 3. **Automatic Laptop Variant & Per-Model Wattage Protection:** All three packages automatically detect your Acer Nitro variant (`ANVxx-xx`) via Windows CIM/WMI, display model-specific GPU TGP / adapter / wattage guidance, open an interactive profile selector when invoked without explicit wattage flags, and abort safely if you run the wrong fix or exceed your laptop's safe wattage cap (pass `-Force` only if you are certain).
-> 4. **Fork-Safe Read-Only Upstream Check:** Install directly from this local fork repository. The old auto-overwrite updater scripts (`*_updater.ps1`) were removed so upstream releases never overwrite your fork. Run `-Action CheckUpstream` (in `SmbusIinFix`) or `-CheckUpstream` (in `ACTPFix`/`ProjectHookFix`) anytime to check if upstream `Faxcon/acer-nitro-power-limit-unlock` published a newer release.
+> 4. **Fork Releases & Read-Only Upstream Check:** Download and install from this fork's [GitHub Releases](https://github.com/T3ll3S-05/acer-nitro-power-limit-unlock/releases) (or a local clone of this repo). The old auto-overwrite updater scripts (`*_updater.ps1`) were removed so upstream releases never overwrite your fork. Run `-Action CheckUpstream` (in `SmbusIinFix`) or `-CheckUpstream` (in `ACTPFix`/`ProjectHookFix`) anytime to check if upstream [`Faxcon/acer-nitro-power-limit-unlock`](https://github.com/Faxcon/acer-nitro-power-limit-unlock/releases) published a newer release.
 > 5. **Portable Testing vs. Permanent Installation:** Each fix below includes a **Test Without Installing** section before installing the Scheduled Task.
 
 ---
