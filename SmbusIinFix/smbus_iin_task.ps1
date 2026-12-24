@@ -1,5 +1,5 @@
 # smbus_iin_task.ps1
-# Version: 0.3.1-fork (based on upstream v0.3.0)
+# Version: 0.3.2-fork (based on upstream v0.3.0)
 # Registers / manages the SmbusIinFix_Watchdog Scheduled Task.
 # Triggers:
 #   1. System Startup (Boot)
@@ -17,7 +17,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$ScriptVersion = "0.3.1-fork"
+$ScriptVersion = "0.3.2-fork"
 
 if (-not $InstallDir) {
     $InstallDir = Join-Path $env:ProgramData "SmbusIinFix"
@@ -56,7 +56,7 @@ switch ($Action) {
   <Triggers>
     <BootTrigger>
       <Enabled>true</Enabled>
-      <Delay>PT10S</Delay>
+      <Delay>PT20S</Delay>
     </BootTrigger>
     <LogonTrigger>
       <Enabled>true</Enabled>

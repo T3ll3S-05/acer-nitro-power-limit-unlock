@@ -1,5 +1,5 @@
 # smbus_iin_ctl.ps1
-# Version: 0.3.1-fork (based on upstream v0.3.0)
+# Version: 0.3.2-fork (based on upstream v0.3.0)
 # Master management CLI for SmbusIinFix (%ProgramData%\SmbusIinFix)
 #
 # Actions:
@@ -34,7 +34,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$ScriptVersion         = "0.3.1-fork"
+$ScriptVersion         = "0.3.2-fork"
 $UpstreamBaseVersion   = "0.3.0"
 $UpstreamRepo          = "Faxcon/acer-nitro-power-limit-unlock"
 

@@ -1,5 +1,5 @@
 # actpfix_pawnio.ps1 - Quanta EC RAM 0x6D (ACTP / 0x056D / 0xFE70856D) <- 0x07 (180W)
-# Version: 0.3.1-fork (based on upstream v0.3.0)
+# Version: 0.3.2-fork (based on upstream v0.3.0)
 # Compatible with Windows PowerShell 5.1 AND PowerShell 7+.
 # Run in an elevated shell:
 #   powershell.exe -ExecutionPolicy Bypass -File .\actpfix_pawnio.ps1
@@ -23,7 +23,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$ScriptVersion         = "0.3.1-fork"
+$ScriptVersion         = "0.3.2-fork"
 $UpstreamBaseVersion   = "0.3.0"
 $UpstreamRepo          = "Faxcon/acer-nitro-power-limit-unlock"
 
@@ -383,13 +383,14 @@ try {
     Write-Output ("Using PawnIOLib: " + $libPath)
     Write-Log ("Using PawnIOLib: " + $libPath)
 
-    if (-not ("ActpEcBridgeV2" -as [type])) {
+    if (-not ("ActpEcBridgeV3" -as [type])) {
         $cs = @"
 using System;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
 
-public sealed class ActpEcBridgeV2 {
+public sealed class ActpEcBridgeV3 {
     [DllImport(@"$libPath", EntryPoint="pawnio_open_win32", CallingConvention=CallingConvention.StdCall)]
     public static extern int Open(out IntPtr handle);
     [DllImport(@"$libPath", EntryPoint="pawnio_load_win32", CallingConvention=CallingConvention.StdCall)]
@@ -399,6 +400,8 @@ public sealed class ActpEcBridgeV2 {
         ulong[] inBuf, UIntPtr inSize, ulong[] outBuf, UIntPtr outSize, out UIntPtr retSize);
     [DllImport(@"$libPath", EntryPoint="pawnio_close_win32", CallingConvention=CallingConvention.StdCall)]
     public static extern int Close(IntPtr handle);
+
+    private const byte EcBusyMask = 0x33;
 
     private readonly IntPtr _h;
     private readonly ulong[] _in1 = new ulong[1];
@@ -410,7 +413,7 @@ public sealed class ActpEcBridgeV2 {
     public byte LastStatus { get; private set; }
     public byte InitStatus { get; private set; }
 
-    public ActpEcBridgeV2(IntPtr handle) { _h = handle; }
+    public ActpEcBridgeV3(IntPtr handle) { _h = handle; }
 
     public byte ReadPort(ushort port) {
         _in1[0] = port;
@@ -446,19 +449,25 @@ public sealed class ActpEcBridgeV2 {
         return false;
     }
 
-    private void DrainObf() {
-        for (int i = 0; i < 4; i++) {
+    private bool WaitEcPortQuiet(int maxWaitMs) {
+        Stopwatch sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < maxWaitMs) {
             byte s = ReadPort(0x66);
             LastStatus = s;
-            if ((s & 0x01) == 0) return;
-            ReadPort(0x62);
+            if ((s & EcBusyMask) == 0) {
+                byte s2 = ReadPort(0x66);
+                LastStatus = s2;
+                if ((s2 & EcBusyMask) == 0) return true;
+            }
+            Thread.Sleep(2);
         }
+        return false;
     }
 
     private bool BeginBurst() {
-        if (!WaitIbfClear(800)) return false;
+        if (!WaitIbfClear(600)) return false;
         WritePort(0x66, 0x82);
-        if (WaitObfSet(100)) ReadPort(0x62);
+        if (WaitObfSet(120)) ReadPort(0x62);
         return true;
     }
 
@@ -475,26 +484,31 @@ public sealed class ActpEcBridgeV2 {
         InitStatus = ReadPort(0x66);
         ThreadPriority prev = Thread.CurrentThread.Priority;
         try {
-            Thread.CurrentThread.Priority = ThreadPriority.Highest;
-            for (int attempt = 1; attempt <= 20; attempt++) {
+            for (int attempt = 1; attempt <= 12; attempt++) {
+                if (!WaitEcPortQuiet(100)) { Thread.Sleep(15); continue; }
                 bool useBurst = (attempt % 2) == 1;
                 bool inBurst = false;
                 try {
-                    DrainObf();
+                    Thread.CurrentThread.Priority = ThreadPriority.AboveNormal;
+                    bool ready = true;
                     if (useBurst) {
-                        if (!BeginBurst()) continue;
-                        inBurst = true;
+                        if (BeginBurst()) { inBurst = true; }
+                        else { ready = false; }
                     }
-                    if (!WaitIbfClear(800)) continue;
-                    WritePort(0x66, 0x80);
-                    if (!WaitIbfClear(800)) continue;
-                    WritePort(0x62, addr);
-                    if (WaitObfSet(1200)) {
-                        return ReadPort(0x62);
+                    if (ready && WaitIbfClear(600)) {
+                        WritePort(0x66, 0x80);
+                        if (WaitIbfClear(600)) {
+                            WritePort(0x62, addr);
+                            if (WaitObfSet(1000)) {
+                                return ReadPort(0x62);
+                            }
+                        }
                     }
                 } finally {
                     if (inBurst) ExitBurstSafe();
+                    Thread.CurrentThread.Priority = prev;
                 }
+                Thread.Sleep(5);
             }
             return -1;
         } finally {
@@ -505,26 +519,34 @@ public sealed class ActpEcBridgeV2 {
     public void WriteEcRam(byte addr, byte val) {
         ThreadPriority prev = Thread.CurrentThread.Priority;
         try {
-            Thread.CurrentThread.Priority = ThreadPriority.Highest;
-            for (int attempt = 1; attempt <= 10; attempt++) {
+            for (int attempt = 1; attempt <= 8; attempt++) {
+                if (!WaitEcPortQuiet(100)) { Thread.Sleep(15); continue; }
                 bool inBurst = false;
+                bool wrote = false;
                 try {
-                    DrainObf();
-                    if (!BeginBurst()) continue;
-                    inBurst = true;
-                    if (!WaitIbfClear(800)) continue;
-                    WritePort(0x66, 0x81);
-                    if (!WaitIbfClear(800)) continue;
-                    WritePort(0x62, addr);
-                    if (!WaitIbfClear(800)) continue;
-                    WritePort(0x62, val);
-                    WaitIbfClear(800);
-                    return;
+                    Thread.CurrentThread.Priority = ThreadPriority.AboveNormal;
+                    if (BeginBurst()) {
+                        inBurst = true;
+                        if (WaitIbfClear(600)) {
+                            WritePort(0x66, 0x81);
+                            if (WaitIbfClear(600)) {
+                                WritePort(0x62, addr);
+                                if (WaitIbfClear(600)) {
+                                    WritePort(0x62, val);
+                                    WaitIbfClear(600);
+                                    wrote = true;
+                                }
+                            }
+                        }
+                    }
                 } finally {
                     if (inBurst) ExitBurstSafe();
+                    Thread.CurrentThread.Priority = prev;
                 }
+                if (wrote) return;
+                Thread.Sleep(5);
             }
-            throw new Exception(string.Format("WriteEcRam(0x{0:X2},0x{1:X2}) failed after 10 attempts (lastStatus=0x{2:X2})", addr, val, LastStatus));
+            throw new Exception(string.Format("WriteEcRam(0x{0:X2},0x{1:X2}) failed after 8 attempts (lastStatus=0x{2:X2})", addr, val, LastStatus));
         } finally {
             Thread.CurrentThread.Priority = prev;
         }
@@ -544,7 +566,7 @@ public sealed class ActpEcBridgeV2 {
 
     $hr = -1
     for ($i = 1; $i -le 10; $i++) {
-        $hr = [ActpEcBridgeV2]::Open([ref]$handle)
+        $hr = [ActpEcBridgeV3]::Open([ref]$handle)
         if ($hr -ge 0) {
             Write-Log ("pawnio_open OK on attempt " + $i)
             break
@@ -557,10 +579,10 @@ public sealed class ActpEcBridgeV2 {
     }
 
     $blobLen = New-Object System.UIntPtr([uint64]$bytes.Length)
-    $hr = [ActpEcBridgeV2]::Load($handle, $bytes, $blobLen)
+    $hr = [ActpEcBridgeV3]::Load($handle, $bytes, $blobLen)
     if ($hr -lt 0) { throw ("pawnio_load failed: 0x" + ("{0:X8}" -f $hr)) }
 
-    $ec = New-Object ActpEcBridgeV2($handle)
+    $ec = New-Object ActpEcBridgeV3($handle)
 
     # Quanta ACTP lives at EC XDATA 0x056D == ACPI EC offset 0x6D (0xFE70856D)
     [byte]$ecOffset = 0x6D
@@ -624,7 +646,7 @@ catch {
     throw
 }
 finally {
-    if ($handle -ne [IntPtr]::Zero) { [void][ActpEcBridgeV2]::Close($handle) }
+    if ($handle -ne [IntPtr]::Zero) { [void][ActpEcBridgeV3]::Close($handle) }
     if ($mutex -ne $null) {
         if ($owned) { try { $mutex.ReleaseMutex() } catch { } }
         $mutex.Dispose()

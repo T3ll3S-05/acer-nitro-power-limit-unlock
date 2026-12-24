@@ -1,5 +1,5 @@
 # smbus_iin_daemon.ps1
-# Version: 0.3.1-fork (based on upstream v0.3.0)
+# Version: 0.3.2-fork (based on upstream v0.3.0)
 # SmbusIinFix - Compal EC SMBus SMPR Charger IC IIN_HOST Watchdog
 # Targets Acer Nitro ANV16-42 / ANV16-61 / ANV17-41 / ANV17-61 (KH62H / KH62K)
 # and Intel Compal variants (ANV16S-71 $KH63U / ANV16-71 $KH62T).
@@ -29,7 +29,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$ScriptVersion       = "0.3.1-fork"
+$ScriptVersion       = "0.3.2-fork"
 $UpstreamBaseVersion = "0.3.0"
 
 $InstallDir     = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
@@ -429,6 +429,22 @@ if (-not (Test-IsAdministrator)) {
     exit 10
 }
 
+# Single-instance guard FIRST (before touching stop.flag, config, logs, or C# compiler; protects Fast User Switching / duplicate LogonTrigger)
+$daemonMutex = $null
+$daemonOwned = $false
+if (-not $DiagnosticOnly) {
+    $daemonMutex = New-SharedMutex -Name "Global\SmbusIinFix_Daemon"
+    try {
+        $daemonOwned = $daemonMutex.WaitOne(0)
+    } catch [System.Threading.AbandonedMutexException] {
+        $daemonOwned = $true
+    }
+    if (-not $daemonOwned) {
+        $daemonMutex.Dispose()
+        exit 0
+    }
+}
+
 # Read initial config, verify laptop variant, locate PawnIO, and load LpcACPIEC.bin inside try/catch so headless SYSTEM startup errors are always logged
 try {
     if (-not $DiagnosticOnly) { Clear-StaleStartupStopFlag }
@@ -441,23 +457,39 @@ try {
     $libPath = Get-PawnIoDllPath
     if (-not $libPath) {
         Write-Log "PawnIOLib.dll not found. Install PawnIO from https://pawnio.eu first." "ERROR"
+        if ($daemonMutex -ne $null) {
+            if ($daemonOwned) { try { $daemonMutex.ReleaseMutex() } catch { } }
+            $daemonMutex.Dispose()
+        }
         exit 11
     }
 
     $blobBytes = Ensure-LpcAcpiEcBlob
 } catch {
     Write-Log ("FATAL (startup): " + $_.Exception.Message) "ERROR"
+    if ($daemonMutex -ne $null) {
+        if ($daemonOwned) { try { $daemonMutex.ReleaseMutex() } catch { } }
+        $daemonMutex.Dispose()
+    }
     exit 1
 }
 
-if (-not ("SmbusIinEcBridgeV4" -as [type])) {
+if (-not ("SmbusIinEcBridgeV5" -as [type])) {
     $cs = @"
 using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
 
-public sealed class SmbusIinEcBridgeV4 : IDisposable {
+public sealed class EcBusyForOsException : Exception {
+    public byte EcStatus { get; private set; }
+    public EcBusyForOsException(byte status)
+        : base(string.Format("EC port busy for OS/ACPI (status=0x{0:X2}); yielding politely.", status)) {
+        EcStatus = status;
+    }
+}
+
+public sealed class SmbusIinEcBridgeV5 : IDisposable {
     [DllImport(@"$libPath", EntryPoint="pawnio_open_win32", CallingConvention=CallingConvention.StdCall)]
     private static extern int PawnOpen(out IntPtr handle);
     [DllImport(@"$libPath", EntryPoint="pawnio_load_win32", CallingConvention=CallingConvention.StdCall)]
@@ -494,6 +526,10 @@ public sealed class SmbusIinEcBridgeV4 : IDisposable {
     private static readonly byte[] SmStatusAddrs  = new byte[] { 0x60, 0x61 };
     private static readonly byte[] SmReadOutAddrs = new byte[] { 0x62, 0x63, 0x64, 0x65 };
     private static readonly byte[] SmEchoAddrs    = new byte[] { 0x62, 0x63 };
+
+    // Bits in EC status port 0x66 indicating OS/ACPI.sys or NitroSense WMI owns the EC:
+    // 0x01=OBF (unread OS data), 0x02=IBF (EC consuming OS byte), 0x10=BURST (OS in burst), 0x20=SCI_EVT (pending OS query)
+    private const byte EcBusyMask = 0x33;
 
     private IntPtr _h = IntPtr.Zero;
     private readonly ulong[] _in1 = new ulong[1];
@@ -598,19 +634,29 @@ public sealed class SmbusIinEcBridgeV4 : IDisposable {
         return false;
     }
 
-    private void DrainObf() {
-        for (int i = 0; i < 4; i++) {
+    // Politely wait until ACPI.sys / NitroSense is NOT actively using EC ports 0x62/0x66.
+    // NEVER steals OBF data from 0x62 (which causes ACPI EventID 15 and DPC desyncs).
+    private void WaitEcPortQuiet(int maxWaitMs) {
+        Stopwatch sw = Stopwatch.StartNew();
+        while (true) {
             byte s = ReadPort(0x66);
             LastStatus = s;
-            if ((s & 0x01) == 0) return;
-            ReadPort(0x62);
+            if ((s & EcBusyMask) == 0) {
+                byte s2 = ReadPort(0x66);
+                LastStatus = s2;
+                if ((s2 & EcBusyMask) == 0) return;
+            }
+            if (sw.ElapsedMilliseconds >= maxWaitMs) {
+                throw new EcBusyForOsException(LastStatus);
+            }
+            Thread.Sleep(2);
         }
     }
 
     private bool BeginBurst() {
-        if (!WaitIbfClear(800)) return false;
+        if (!WaitIbfClear(600)) return false;
         WritePort(0x66, 0x82);
-        if (WaitObfSet(100)) ReadPort(0x62);
+        if (WaitObfSet(120)) ReadPort(0x62);
         return true;
     }
 
@@ -626,26 +672,31 @@ public sealed class SmbusIinEcBridgeV4 : IDisposable {
     public int ReadEcRam(byte addr) {
         ThreadPriority prev = Thread.CurrentThread.Priority;
         try {
-            Thread.CurrentThread.Priority = ThreadPriority.Highest;
-            for (int attempt = 1; attempt <= 20; attempt++) {
+            for (int attempt = 1; attempt <= 4; attempt++) {
+                WaitEcPortQuiet(40);
                 bool useBurst = (attempt % 2) == 1;
                 bool inBurst = false;
                 try {
-                    DrainObf();
+                    Thread.CurrentThread.Priority = ThreadPriority.AboveNormal;
+                    bool ready = true;
                     if (useBurst) {
-                        if (!BeginBurst()) continue;
-                        inBurst = true;
+                        if (BeginBurst()) { inBurst = true; }
+                        else { ready = false; }
                     }
-                    if (!WaitIbfClear(800)) continue;
-                    WritePort(0x66, 0x80);
-                    if (!WaitIbfClear(800)) continue;
-                    WritePort(0x62, addr);
-                    if (WaitObfSet(1200)) {
-                        return ReadPort(0x62);
+                    if (ready && WaitIbfClear(600)) {
+                        WritePort(0x66, 0x80);
+                        if (WaitIbfClear(600)) {
+                            WritePort(0x62, addr);
+                            if (WaitObfSet(1000)) {
+                                return ReadPort(0x62);
+                            }
+                        }
                     }
                 } finally {
                     if (inBurst) ExitBurstSafe();
+                    Thread.CurrentThread.Priority = prev;
                 }
+                Thread.Sleep(2);
             }
             return -1;
         } finally { Thread.CurrentThread.Priority = prev; }
@@ -654,29 +705,31 @@ public sealed class SmbusIinEcBridgeV4 : IDisposable {
     public bool ReadEcRamBlock(byte[] addrs, byte[] dest) {
         ThreadPriority prev = Thread.CurrentThread.Priority;
         try {
-            Thread.CurrentThread.Priority = ThreadPriority.Highest;
-            for (int attempt = 1; attempt <= 12; attempt++) {
+            for (int attempt = 1; attempt <= 4; attempt++) {
+                WaitEcPortQuiet(40);
                 bool useBurst = (attempt % 2) == 1;
                 bool inBurst = false;
                 try {
-                    DrainObf();
-                    if (useBurst) {
-                        if (!BeginBurst()) continue;
-                        inBurst = true;
-                    }
+                    Thread.CurrentThread.Priority = ThreadPriority.AboveNormal;
                     bool ok = true;
-                    for (int k = 0; k < addrs.Length; k++) {
-                        if (!WaitIbfClear(800)) { ok = false; break; }
+                    if (useBurst) {
+                        if (BeginBurst()) { inBurst = true; }
+                        else { ok = false; }
+                    }
+                    for (int k = 0; ok && k < addrs.Length; k++) {
+                        if (!WaitIbfClear(600)) { ok = false; break; }
                         WritePort(0x66, 0x80);
-                        if (!WaitIbfClear(800)) { ok = false; break; }
+                        if (!WaitIbfClear(600)) { ok = false; break; }
                         WritePort(0x62, addrs[k]);
-                        if (!WaitObfSet(1200)) { ok = false; break; }
+                        if (!WaitObfSet(1000)) { ok = false; break; }
                         dest[k] = ReadPort(0x62);
                     }
                     if (ok) return true;
                 } finally {
                     if (inBurst) ExitBurstSafe();
+                    Thread.CurrentThread.Priority = prev;
                 }
+                Thread.Sleep(2);
             }
             return false;
         } finally { Thread.CurrentThread.Priority = prev; }
@@ -685,24 +738,32 @@ public sealed class SmbusIinEcBridgeV4 : IDisposable {
     public void WriteEcRam(byte addr, byte val) {
         ThreadPriority prev = Thread.CurrentThread.Priority;
         try {
-            Thread.CurrentThread.Priority = ThreadPriority.Highest;
-            for (int attempt = 1; attempt <= 10; attempt++) {
+            for (int attempt = 1; attempt <= 4; attempt++) {
+                WaitEcPortQuiet(40);
                 bool inBurst = false;
+                bool wrote = false;
                 try {
-                    DrainObf();
-                    if (!BeginBurst()) continue;
-                    inBurst = true;
-                    if (!WaitIbfClear(800)) continue;
-                    WritePort(0x66, 0x81);
-                    if (!WaitIbfClear(800)) continue;
-                    WritePort(0x62, addr);
-                    if (!WaitIbfClear(800)) continue;
-                    WritePort(0x62, val);
-                    WaitIbfClear(800);
-                    return;
+                    Thread.CurrentThread.Priority = ThreadPriority.AboveNormal;
+                    if (BeginBurst()) {
+                        inBurst = true;
+                        if (WaitIbfClear(600)) {
+                            WritePort(0x66, 0x81);
+                            if (WaitIbfClear(600)) {
+                                WritePort(0x62, addr);
+                                if (WaitIbfClear(600)) {
+                                    WritePort(0x62, val);
+                                    WaitIbfClear(600);
+                                    wrote = true;
+                                }
+                            }
+                        }
+                    }
                 } finally {
                     if (inBurst) ExitBurstSafe();
+                    Thread.CurrentThread.Priority = prev;
                 }
+                if (wrote) return;
+                Thread.Sleep(2);
             }
             throw new Exception(string.Format("WriteEcRam(0x{0:X2},0x{1:X2}) failed (lastStatus=0x{2:X2})", addr, val, LastStatus));
         } finally { Thread.CurrentThread.Priority = prev; }
@@ -711,27 +772,31 @@ public sealed class SmbusIinEcBridgeV4 : IDisposable {
     private void WriteEcRamBatch(byte[] addrs, byte[] vals) {
         ThreadPriority prev = Thread.CurrentThread.Priority;
         try {
-            Thread.CurrentThread.Priority = ThreadPriority.Highest;
             for (int attempt = 1; attempt <= 3; attempt++) {
+                WaitEcPortQuiet(40);
                 bool inBurst = false;
+                bool ok = false;
                 try {
-                    DrainObf();
-                    if (!BeginBurst()) continue;
-                    inBurst = true;
-                    bool ok = true;
-                    for (int k = 0; k < addrs.Length; k++) {
-                        if (!WaitIbfClear(800)) { ok = false; break; }
-                        WritePort(0x66, 0x81);
-                        if (!WaitIbfClear(800)) { ok = false; break; }
-                        WritePort(0x62, addrs[k]);
-                        if (!WaitIbfClear(800)) { ok = false; break; }
-                        WritePort(0x62, vals[k]);
+                    Thread.CurrentThread.Priority = ThreadPriority.AboveNormal;
+                    if (BeginBurst()) {
+                        inBurst = true;
+                        ok = true;
+                        for (int k = 0; k < addrs.Length; k++) {
+                            if (!WaitIbfClear(600)) { ok = false; break; }
+                            WritePort(0x66, 0x81);
+                            if (!WaitIbfClear(600)) { ok = false; break; }
+                            WritePort(0x62, addrs[k]);
+                            if (!WaitIbfClear(600)) { ok = false; break; }
+                            WritePort(0x62, vals[k]);
+                        }
+                        WaitIbfClear(600);
                     }
-                    WaitIbfClear(800);
-                    if (ok) return;
                 } finally {
                     if (inBurst) ExitBurstSafe();
+                    Thread.CurrentThread.Priority = prev;
                 }
+                if (ok) return;
+                Thread.Sleep(2);
             }
         } finally { Thread.CurrentThread.Priority = prev; }
 
@@ -745,16 +810,15 @@ public sealed class SmbusIinEcBridgeV4 : IDisposable {
         while (sw.ElapsedMilliseconds < 250) {
             int v = ReadEcRam(0x60);
             if (v == 0x00) return;
-            if (sw.ElapsedMilliseconds < 2) {
-                Thread.Yield();
-            } else {
-                Thread.Sleep(1);
-            }
+            Thread.Sleep(4);
         }
         throw new Exception(string.Format("EC SMBus SMPR (0x60) stayed busy: 0x{0:X2}", ReadEcRam(0x60)));
     }
 
     private byte WaitSmstDone() {
+        // Give the 100 kHz SMBus transaction ~3 ms to complete before the first status read
+        // (avoids dozens of redundant burst polls colliding with ACPI.sys / NitroSense)
+        Thread.Sleep(3);
         Stopwatch sw = Stopwatch.StartNew();
         while (sw.ElapsedMilliseconds < 350) {
             if (ReadEcRamBlock(SmStatusAddrs, _buf2)) {
@@ -762,12 +826,7 @@ public sealed class SmbusIinEcBridgeV4 : IDisposable {
                 byte st = _buf2[1];
                 if (pr == 0x00 && (st & 0xDF) != 0) return st;
             }
-            // Brief yield during first ~2ms avoids a 15.6ms default OS sleep while holding Global\Access_EC
-            if (sw.ElapsedMilliseconds < 2) {
-                Thread.Yield();
-            } else {
-                Thread.Sleep(1);
-            }
+            Thread.Sleep(3);
         }
         int lastPr = ReadEcRam(0x60);
         int lastSt = ReadEcRam(0x61);
@@ -819,25 +878,8 @@ public sealed class SmbusIinEcBridgeV4 : IDisposable {
     Add-Type -TypeDefinition $cs
 }
 
-# Single-instance guard for daemon mode (skipped for -DiagnosticOnly)
-$daemonMutex = $null
-$daemonOwned = $false
-if (-not $DiagnosticOnly) {
-    $daemonMutex = New-SharedMutex -Name "Global\SmbusIinFix_Daemon"
-    try {
-        $daemonOwned = $daemonMutex.WaitOne(0)
-    } catch [System.Threading.AbandonedMutexException] {
-        $daemonOwned = $true
-    }
-    if (-not $daemonOwned) {
-        Write-Log "Another SmbusIinFix daemon instance is already running. Exiting duplicate." "INFO"
-        $daemonMutex.Dispose()
-        exit 0
-    }
-}
-
 $ecMutex = New-SharedMutex -Name "Global\Access_EC"
-$bridge  = New-Object SmbusIinEcBridgeV4
+$bridge  = New-Object SmbusIinEcBridgeV5
 
 function Open-PawnIoWithRetry {
     param([int]$MaxAttempts = 10, [int]$DelayMs = 2000)
@@ -904,6 +946,12 @@ function Invoke-SmbusReadWithRetry {
             if ($null -eq $Validator -or (& $Validator $lastVal)) {
                 return @{ Ok = $true; Value = $lastVal; Attempts = $attempt }
             }
+        } catch [EcBusyForOsException] {
+            $lastErr = $_
+            if ($attempt -lt $Retries) {
+                Start-Sleep -Milliseconds 200
+                continue
+            }
         } catch {
             $lastErr = $_
         }
@@ -926,7 +974,7 @@ function Invoke-WriteAndVerifyIin {
 
     for ($try = 1; $try -le $MaxWriteVerifyTries; $try++) {
         $lastErr = $null
-        if ([SmbusIinEcBridgeV4]::GetAcLineStatus() -ne 1) {
+        if ([SmbusIinEcBridgeV5]::GetAcLineStatus() -ne 1) {
             return @{ Verified = $false; AcUnplugged = $true; Attempts = $try; Readback = [uint16]0 }
         }
 
@@ -942,6 +990,9 @@ function Invoke-WriteAndVerifyIin {
                 return @{ Verified = $true; AcUnplugged = $false; Attempts = $try; Readback = $rb.Value }
             }
             Write-Log ("Write verification mismatch on attempt #{0}: wrote 0x{1:X4}, read back 0x{2:X4}; retrying..." -f $try, $TargetWord, $rb.Value) "WARN"
+        } catch [EcBusyForOsException] {
+            # Re-throw immediately so main loop yields politely to ACPI.sys / NitroSense
+            throw
         } catch {
             $lastErr = $_
         }
@@ -963,14 +1014,24 @@ function Invoke-HardwareDiagnostic {
         Open-PawnIoWithRetry -MaxAttempts 5 -DelayMs 1000
     }
 
-    $pwr    = [SmbusIinEcBridgeV4]::GetPowerSnapshot()
+    $pwr    = [SmbusIinEcBridgeV5]::GetPowerSnapshot()
     $acLine = $pwr.ACLineStatus
 
     $ec04 = -1
-    for ($i = 1; $i -le 3; $i++) {
-        $ec04 = Invoke-WithEcLock -TimeoutMs 1500 -Action { return [int]$bridge.ReadEcRam(0x04) }
-        if ($ec04 -ge 0) { break }
-        Start-Sleep -Milliseconds $ReadRetryDelayMs
+    $ec04BusyErr = $null
+    for ($i = 1; $i -le 6; $i++) {
+        $ec04BusyErr = $null
+        try {
+            $ec04 = Invoke-WithEcLock -TimeoutMs 1500 -Action { return [int]$bridge.ReadEcRam(0x04) }
+            if ($ec04 -ge 0) { break }
+            Start-Sleep -Milliseconds $ReadRetryDelayMs
+        } catch [EcBusyForOsException] {
+            $ec04BusyErr = $_
+            if ($i -lt 6) { Start-Sleep -Milliseconds 200 }
+        }
+    }
+    if ($ec04 -lt 0 -and $null -ne $ec04BusyErr) {
+        throw $ec04BusyErr.Exception
     }
 
     $mfgRes = Invoke-SmbusReadWithRetry -Reg $RegMfgId -Validator { param($v) $v -eq $ExpectedMfgId }
@@ -1049,8 +1110,19 @@ try {
     $bootAttempts = if ($DiagnosticOnly) { 3 } else { 10 }
     Open-PawnIoWithRetry -MaxAttempts $bootAttempts -DelayMs 2000
 
-    # Mandatory startup hardware diagnostic
-    $diag = Invoke-HardwareDiagnostic -RequireAcCheck
+    # Mandatory startup hardware diagnostic (yield & retry briefly if ACPI.sys / NitroSense holds EC busy at boot)
+    $diag = $null
+    $diagMaxTries = if ($DiagnosticOnly) { 3 } else { 6 }
+    for ($dTry = 1; $dTry -le $diagMaxTries; $dTry++) {
+        try {
+            $diag = Invoke-HardwareDiagnostic -RequireAcCheck
+            break
+        } catch [EcBusyForOsException] {
+            if ($dTry -ge $diagMaxTries) { throw }
+            Write-Log ("Startup diagnostic yielded to OS/ACPI EC activity (attempt #{0}/{1}); retrying in 500ms..." -f $dTry, $diagMaxTries) "WARN"
+            Start-Sleep -Milliseconds 500
+        }
+    }
 
     $targetDesc = Format-ApproxWatts -WordVal $cfg.TargetWord
     if ($DiagnosticOnly) {
@@ -1172,7 +1244,7 @@ try {
             }
         }
 
-        $acLine = [SmbusIinEcBridgeV4]::GetAcLineStatus()
+        $acLine = [SmbusIinEcBridgeV5]::GetAcLineStatus()
 
         if ($acLine -ne 1) {
             if ($state -ne "Standby") {
@@ -1205,6 +1277,9 @@ try {
             $standbyEc04 = -1
             try {
                 $standbyEc04 = Invoke-WithEcLock -TimeoutMs 500 -Action { return [int]$bridge.ReadEcRam(0x04) }
+            } catch [EcBusyForOsException] {
+                Start-Sleep -Milliseconds $cfg.StandbyIntervalMs
+                continue
             } catch {
                 $consecutiveErrors++
                 if (($monoSw.ElapsedMilliseconds - $lastErrorLogMs) -ge 10000) {
@@ -1249,7 +1324,7 @@ try {
                 Start-Sleep -Milliseconds 100
             }
             if (Test-StopRequested) { break }
-            if ([SmbusIinEcBridgeV4]::GetAcLineStatus() -ne 1) { continue }
+            if ([SmbusIinEcBridgeV5]::GetAcLineStatus() -ne 1) { continue }
 
             try {
                 $plugDiag = Invoke-HardwareDiagnostic
@@ -1271,6 +1346,10 @@ try {
                     Start-Sleep -Milliseconds $cfg.StandbyIntervalMs
                     continue
                 }
+            } catch [EcBusyForOsException] {
+                $recoveredGlitchCount++
+                Start-Sleep -Milliseconds 500
+                continue
             } catch {
                 $consecutiveErrors++
                 if (($monoSw.ElapsedMilliseconds - $lastErrorLogMs) -ge 10000) {
@@ -1354,6 +1433,11 @@ try {
                             $tickResult = @{ Action = "NeedsWrite"; Prev = $dropVal }
                         }
                     }
+                } catch [EcBusyForOsException] {
+                    # OS/ACPI.sys or NitroSense is actively using EC ports 0x62/0x66 -> yield politely without fighting it!
+                    $tickResult  = @{ Action = "EcBusyYield" }
+                    $lastTickErr = $null
+                    break
                 } catch {
                     $lastTickErr = $_
                     $tickResult  = @{ Action = "TransientErr" }
@@ -1368,7 +1452,7 @@ try {
 
                 if ($attempt -lt $MaxReadRetries) {
                     Start-Sleep -Milliseconds $ReadRetryDelayMs
-                    if ([SmbusIinEcBridgeV4]::GetAcLineStatus() -ne 1) {
+                    if ([SmbusIinEcBridgeV5]::GetAcLineStatus() -ne 1) {
                         $tickResult  = @{ Action = "AcUnplugged" }
                         $lastTickErr = $null
                         break
@@ -1378,6 +1462,13 @@ try {
 
             if ($null -ne $lastTickErr) {
                 throw $lastTickErr.Exception
+            }
+
+            if ($tickResult.Action -eq "EcBusyYield") {
+                # Pause briefly to let NitroSense / ACPI.sys finish its EC transaction cleanly
+                $recoveredGlitchCount++
+                Start-Sleep -Milliseconds 250
+                continue
             }
 
             # Phase 2: Execute write + verification once (outside read-retry loop)
@@ -1409,7 +1500,7 @@ try {
                 Start-Sleep -Milliseconds $cfg.StandbyIntervalMs
                 continue
             } elseif ($tickResult.Action -eq "InsaneRead" -or $tickResult.Action -eq "GlitchRead") {
-                $curAc = [SmbusIinEcBridgeV4]::GetAcLineStatus()
+                $curAc = [SmbusIinEcBridgeV5]::GetAcLineStatus()
                 $ec04Text = if ($tickResult.Ec04 -ge 0) { ("0x{0:X2}" -f $tickResult.Ec04) } else { "N/A" }
                 Write-Log ("Unexpected IIN_HOST 0x{0:X4} ({1}) persisted across {2} reads (ACLine={3}, EC[0x04]={4}; possible SMBus contention or adapter transition). Switching to STANDBY for re-verification." -f $tickResult.Cur, $tickResult.Action, $MaxReadRetries, $curAc, $ec04Text) "WARN"
                 $state = "Standby"
@@ -1435,6 +1526,10 @@ try {
             }
 
             Start-Sleep -Milliseconds $cfg.PollIntervalMs
+        } catch [EcBusyForOsException] {
+            # Phase 2 write saw OS/ACPI.sys or NitroSense active on EC -> yield cleanly without escalating error count
+            $recoveredGlitchCount++
+            Start-Sleep -Milliseconds 250
         } catch {
             $consecutiveErrors++
             if (($monoSw.ElapsedMilliseconds - $lastErrorLogMs) -ge 10000) {

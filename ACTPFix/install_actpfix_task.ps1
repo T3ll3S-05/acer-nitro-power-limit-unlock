@@ -1,5 +1,5 @@
 # install_actpfix_task.ps1
-# Version: 0.3.1-fork (based on upstream v0.3.0)
+# Version: 0.3.2-fork (based on upstream v0.3.0)
 # Installs actpfix_pawnio.ps1 into %ProgramData%\actpfix, verifies laptop variant compatibility,
 # applies model-aware wattage guidance, hardens folder ACLs, and registers startup/logon/wake
 # (including Modern Standby EventID 507) Scheduled Task.
@@ -24,7 +24,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$ScriptVersion = "0.3.1-fork"
+$ScriptVersion = "0.3.2-fork"
 $taskName      = "ACTPFix (PawnIO)"
 $installDir    = Join-Path $env:ProgramData "actpfix"
 
