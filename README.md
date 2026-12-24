@@ -7,6 +7,14 @@
 [![License](https://img.shields.io/badge/license-AGPL--3.0-green?style=flat-square)](#7-license)
 [![Buy Me a Coffee](https://img.shields.io/badge/Donate-Buy%20Me%20a%20Coffee%20%E2%98%95-FFDD00?style=flat-square&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/faxcon94)
 
+> [!NOTE]
+> **Local Changes on Top of Upstream `v0.3.0` (`SmbusIinFix` — Added `180W` Profile):**
+> Only [`SmbusIinFix/smbus_iin_ctl.ps1`](SmbusIinFix/smbus_iin_ctl.ps1) and [`SmbusIinFix/smbus_iin_daemon.ps1`](SmbusIinFix/smbus_iin_daemon.ps1) were modified (`ProjectHookFix`, `ACTPFix`, and all updater scripts remain untouched):
+> - **New `180W` profile (`0x1200`):** Added `"180W"` alongside `160W` (`0x1000`, default) and `170W` (`0x1100`, fallback) in `smbus_iin_ctl.ps1` (`ValidateSet` + `$ProfileMap`), targeting `IIN_HOST` (`0x3F`) = **`0x1200`** (`4608 × 2 = 9216 mA` effective @ `5 mΩ` shunt, **`~179.7 W` / `~180 W DC @ 19.5 V`**).
+> - **Updated safe target ceiling:** Raised `$MaxSafeTarget` from `0x1100` to **`0x1200`** in `smbus_iin_daemon.ps1` so `0x1200` is accepted cleanly on config load, hot-reload, and downgrade transitions, while `$MaxStockRead = 0x1200` (inclusive) continues to reject reads `> 0x1200` as out-of-range/glitch reads.
+> - **All `v0.3.0` safety features preserved:** `SmbusIinEcBridgeV3` atomic burst writes/pair reads, mandatory `0x3F` readback verification, 5× retry logic, 150 ms default polling, CIM/WMI variant verification, and legacy `v0.2.0` (`"180W"` + `0x1100` → `"170W"`) migration.
+> - **Usage & adapter note:** Use a **230 W barrel adapter** for the `180W` profile (`~179.7 W DC` leaves minimal OCP margin on a 180 W brick). Install directly from this local folder (`.\SmbusIinFix\smbus_iin_ctl.ps1 -Action Install -Profile 180W`) or switch with `-Action SetProfile -Profile 180W` — avoid the upstream GitHub Release one-liner or `-Action Update`, which would overwrite these local changes with upstream `v0.3.0`.
+
 A comprehensive technical guide covering the root causes of the **~135 W input power limit** and **Hybrid Power battery drain** observed across Acer Nitro V15, V16, V16S, and V17 laptops, along with safe runtime unlock solutions, a full BIOS/model compatibility matrix, and setup instructions.
 
 > [!IMPORTANT]
@@ -82,6 +90,7 @@ Instead, our scripts use the signed kernel driver **[PawnIO](https://pawnio.eu)*
     - `0x0CC0` (`3264 × 2 = 6528 mA`, ~127 W DC @ 19.5 V — EC stock 135 W profile)
     - **`0x1000`** (`4096 × 2 = 8192 mA`, **~160 W DC @ 19.5 V** — **`160W` default profile**)
     - **`0x1100`** (`4352 × 2 = 8704 mA`, **~170 W DC @ 19.5 V** — **`170W` optional profile**, leaving ~10 W / ~0.5 A OCP headroom on standard 180 W bricks)
+    - **`0x1200`** (`4608 × 2 = 9216 mA`, **~180 W DC @ 19.5 V** — **`180W` optional profile**, for **230 W** barrel adapters)
   - **Contention-Resilient Watchdog Loop (`v0.3.0`):** Because the EC charger loop resets `0x3F` back to `0x0CC0` periodically (~4–5 s on `KH62H`, ~5.4–7.9 s on Intel `$KH63U`), **`SmbusIinFix`** leaves `EC[0x04]` at stock `0x06` and runs a `SYSTEM` daemon (`SmbusIinFix/smbus_iin_daemon.ps1`) with variant verification, fail-safe hardware ID checks, atomic ACPI Burst SMBus mailbox access (`SmbusIinEcBridgeV3`), mandatory write readback verification, and SMBus glitch filtering:
     - **Active (Barrel AC `EC[0x04] == 0x06`):** Polls every **`150 ms`** (releasing `Global\Access_EC` between ticks so HWiNFO64 and NitroSense run smoothly).
     - **Standby (Battery / USB-C PD):** Switches to **`1500 ms` OS-only check** (`GetSystemPowerStatus`) with **zero SMBus traffic**, and automatically resumes when barrel AC is reconnected or after Sleep/Hibernation/Modern Standby resume.
@@ -289,7 +298,7 @@ Targets Compal models with the EC Flash ROM `0xFF` Charger `IIN_HOST` lock (`ANV
 
 - **Verified Hardware (Live-Tested):** `ANV16-42` (`KH62H`), `ANV16S-71` (`$KH63U`)
 - **Expected to Work (Statically Matched):** `ANV16-42` (`KH62K`), `ANV16-61` (`KH62H` / `KH62K`), `ANV17-41` (`KH62H` / `KH62K`), `ANV17-61` (`KH62H` / `KH62K`), `ANV16-71` (`KH62T`)
-- **Power Profiles (`5 mΩ` shunt, DC @ 19.5 V):** `160W` (`0x1000` / `8192 mA` / ~160 W DC, default) and `170W` (`0x1100` / `8704 mA` / ~170 W DC, optional — preserves ~10 W OCP headroom on standard 180 W bricks). **Requires a 180 W or 230 W Acer barrel charger**—do not use with the stock 135 W charger.
+- **Power Profiles (`5 mΩ` shunt, DC @ 19.5 V):** `160W` (`0x1000` / `8192 mA` / ~160 W DC, default), `170W` (`0x1100` / `8704 mA` / ~170 W DC, optional — preserves ~10 W OCP headroom on standard 180 W bricks), and `180W` (`0x1200` / `9216 mA` / ~179.7 W DC, optional — **requires a 230 W barrel adapter**). **Requires at least a 180 W Acer barrel charger (230 W for `180W`)**—do not use with the stock 135 W charger.
 
 #### Test Without Installing (Portable / No Scheduled Task)
 ```powershell
@@ -329,12 +338,12 @@ Pop-Location
 Remove-Item $zip, $dest -Recurse -Force -ErrorAction SilentlyContinue
 ```
 
-**Option B — From a Manually Downloaded / Extracted Release Folder:**
+**Option B — From This Local Folder (Required for the `180W` Profile):**
 ```powershell
 cd "<EXTRACTED_PATH>\SmbusIinFix"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\smbus_iin_ctl.ps1 -Action Install
 ```
-*(Optional: add `-Profile 170W` or `-DisableUpdateCheck`.)*
+*(Optional: add `-Profile 170W`, `-Profile 180W` [with a 230 W adapter], or `-DisableUpdateCheck`.)*
 
 #### Verify, Update & Manage (`C:\ProgramData\SmbusIinFix`)
 ```powershell
@@ -343,6 +352,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\SmbusIin
 Get-Content "C:\ProgramData\SmbusIinFix\smbus_iin_daemon.log" -Tail 20
 
 # Switch power profile dynamically (hot-reloads within ~2 seconds)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action SetProfile -Profile 180W
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action SetProfile -Profile 170W
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action SetProfile -Profile 160W
 
