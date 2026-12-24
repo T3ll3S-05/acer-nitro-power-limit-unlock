@@ -14,6 +14,7 @@
 #       0x0CC0 (3264) x 2 = 6528 mA (~127 W DC @ 19.5 V; EC stock 135 W profile)
 #       0x1000 (4096) x 2 = 8192 mA (~160 W DC @ 19.5 V; default 160W profile)
 #       0x1100 (4352) x 2 = 8704 mA (~170 W DC @ 19.5 V; optional 170W profile, leaves ~10 W OCP margin on 180 W bricks)
+#       0x1200 (4608) x 2 = 9216 mA (~180 W DC @ 19.5 V; optional 180W profile, for 230 W barrel adapters)
 #   - AC presence is read from Windows GetSystemPowerStatus() (ACLine=1).
 #   - EC[0x04] stays at stock 0x06 (EC's stock 135 W barrel profile, NOT a wattage sensor)
 #     so EC never drops to the ~60 W fallback.
@@ -45,9 +46,9 @@ $StopFlagFile   = Join-Path $InstallDir "stop.flag"
 [uint16]$ExpectedDevId = 0x0038
 [byte]$ExpectedEc04    = 0x06
 
-# Hard safety bounds for 5 mOhm shunt (0x0C00 = 6144 mA / ~120 W .. 0x1100 = 8704 mA / ~170 W @ 19.5 V)
+# Hard safety bounds for 5 mOhm shunt (0x0C00 = 6144 mA / ~120 W .. 0x1200 = 9216 mA / ~180 W @ 19.5 V)
 [uint16]$MinSafeTarget = 0x0C00
-[uint16]$MaxSafeTarget = 0x1100
+[uint16]$MaxSafeTarget = 0x1200
 [uint16]$MinStockRead  = 0x0800
 [uint16]$MaxStockRead  = 0x1200
 
@@ -768,7 +769,7 @@ try {
     Set-Content -Path $PidFile -Value $PID -Encoding ASCII -Force
 
     Write-Log ("DAEMON STARTED (v{0}, PID={1}): Profile={2}, Target=0x{3:X4} ({4}), ActivePoll={5}ms, StandbyPoll={6}ms" -f $ScriptVersion, $PID, $cfg.Profile, $cfg.TargetWord, $targetDesc, $cfg.PollIntervalMs, $cfg.StandbyIntervalMs)
-    Write-Log "SAFETY NOTICE: EC[0x04]=0x06 only reflects the EC's stock 135W barrel profile (not a wattage sensor). Make sure a 180W or 230W barrel adapter is physically connected (do NOT use the stock 135W brick with 160W/170W profiles)." "WARN"
+    Write-Log "SAFETY NOTICE: EC[0x04]=0x06 only reflects the EC's stock 135W barrel profile (not a wattage sensor). Make sure a 180W or 230W barrel adapter is physically connected (do NOT use the stock 135W brick with 160W/170W/180W profiles; use a 230W adapter for 180W)." "WARN"
 
     $state                = if ($diag.OnBarrelAc) { "Active" } else { "Standby" }
     $lastTickUtc          = [DateTime]::UtcNow

@@ -9,7 +9,7 @@
 #   Stop               - Stop the background loop cleanly
 #   DisableAutoStart   - Disable the auto-start scheduled task (boot/logon/wake)
 #   EnableAutoStart    - Re-enable the auto-start scheduled task
-#   SetProfile         - Switch power profile: 160W (0x1000, default) or 170W (0x1100)
+#   SetProfile         - Switch power profile: 160W (0x1000, default), 170W (0x1100), or 180W (0x1200)
 #   Status             - Show daemon, task, active profile, update status, and live hardware telemetry
 #   Diagnostic         - Run read-only variant & hardware check without modifying anything
 #   CheckUpdate        - Check GitHub Releases for a newer version
@@ -22,7 +22,7 @@ param(
     [ValidateSet("Install", "Uninstall", "Start", "Stop", "DisableAutoStart", "EnableAutoStart", "SetProfile", "Status", "Diagnostic", "CheckUpdate", "Update", "DisableUpdateCheck", "EnableUpdateCheck")]
     [string]$Action,
 
-    [ValidateSet("160W", "170W")]
+    [ValidateSet("160W", "170W", "180W")]
     [string]$Profile = "160W",
 
     [int]$PollIntervalMs = 150,
@@ -47,6 +47,7 @@ $LogFile       = Join-Path $InstallDir "smbus_iin_daemon.log"
 $ProfileMap = @{
     "160W" = @{ WordHex = "0x1000"; WordDec = 4096; EffectiveMa = 8192; ApproxWatts = "~160 W DC @ 19.5 V" }
     "170W" = @{ WordHex = "0x1100"; WordDec = 4352; EffectiveMa = 8704; ApproxWatts = "~170 W DC @ 19.5 V" }
+    "180W" = @{ WordHex = "0x1200"; WordDec = 4608; EffectiveMa = 9216; ApproxWatts = "~180 W DC @ 19.5 V" }
 }
 
 function Test-IsAdministrator {
@@ -350,7 +351,11 @@ switch ($Action) {
         Write-ConfigFile -Prof $Profile -PollMs $currentPoll -AllowUnsupported:$allowUnsup
         $pInfo = $ProfileMap[$Profile]
         Write-Output ("Profile set to {0}: IIN_HOST={1} ({2} mA effective, {3})." -f $Profile, $pInfo.WordHex, $pInfo.EffectiveMa, $pInfo.ApproxWatts)
-        Write-Output "SAFETY NOTICE: EC[0x04]=0x06 only reflects the EC's stock 135W barrel profile (not a wattage sensor). Ensure a 180W or 230W barrel adapter is physically connected."
+        if ($Profile -eq "180W") {
+            Write-Output "SAFETY NOTICE: EC[0x04]=0x06 only reflects the EC's stock 135W barrel profile (not a wattage sensor). Ensure a 230W barrel adapter is physically connected for the 180W profile (~179.7 W DC leaves minimal OCP margin on a 180W brick)."
+        } else {
+            Write-Output "SAFETY NOTICE: EC[0x04]=0x06 only reflects the EC's stock 135W barrel profile (not a wattage sensor). Ensure a 180W or 230W barrel adapter is physically connected."
+        }
         $proc = Get-DaemonProcess
         if ($proc) {
             Write-Output "Running daemon (PID=$($proc.Id)) will hot-reload the new profile within ~2 seconds."
