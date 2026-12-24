@@ -1,5 +1,5 @@
 # smbus_iin_task.ps1
-# Version: 0.3.0
+# Version: 0.3.1-fork (based on upstream v0.3.0)
 # Registers / manages the SmbusIinFix_Watchdog Scheduled Task.
 # Triggers:
 #   1. System Startup (Boot)
@@ -12,12 +12,16 @@ param(
     [Parameter(Mandatory = $true)]
     [ValidateSet("Install", "Uninstall", "Enable", "Disable", "Status")]
     [string]$Action,
-    [string]$InstallDir = "C:\ProgramData\SmbusIinFix",
+    [string]$InstallDir = "",
     [string]$TaskName   = "SmbusIinFix_Watchdog"
 )
 
 $ErrorActionPreference = "Stop"
-$ScriptVersion = "0.3.0"
+$ScriptVersion = "0.3.1-fork"
+
+if (-not $InstallDir) {
+    $InstallDir = Join-Path $env:ProgramData "SmbusIinFix"
+}
 
 function Test-IsAdministrator {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -30,6 +34,7 @@ if (-not (Test-IsAdministrator)) {
 }
 
 $daemonScript = Join-Path $InstallDir "smbus_iin_daemon.ps1"
+$psExe        = Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\powershell.exe"
 
 switch ($Action) {
     "Install" {
@@ -39,6 +44,7 @@ switch ($Action) {
 
         $xmlSafeDir    = [System.Security.SecurityElement]::Escape($InstallDir)
         $xmlSafeScript = [System.Security.SecurityElement]::Escape($daemonScript)
+        $xmlSafePs     = [System.Security.SecurityElement]::Escape($psExe)
 
         $taskXml = @"
 <?xml version="1.0" encoding="UTF-16"?>
@@ -100,7 +106,7 @@ switch ($Action) {
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe</Command>
+      <Command>$xmlSafePs</Command>
       <Arguments>-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$xmlSafeScript"</Arguments>
       <WorkingDirectory>$xmlSafeDir</WorkingDirectory>
     </Exec>

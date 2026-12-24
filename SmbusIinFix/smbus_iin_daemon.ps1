@@ -1,5 +1,5 @@
 # smbus_iin_daemon.ps1
-# Version: 0.3.0
+# Version: 0.3.1-fork (based on upstream v0.3.0)
 # SmbusIinFix - Compal EC SMBus SMPR Charger IC IIN_HOST Watchdog
 # Targets Acer Nitro ANV16-42 / ANV16-61 / ANV17-41 / ANV17-61 (KH62H / KH62K)
 # and Intel Compal variants (ANV16S-71 $KH63U / ANV16-71 $KH62T).
@@ -12,29 +12,35 @@
 #       0xFF (Device ID)       = 0x0038 (TI BQ24780S / BQ2478x)
 #   - Sense resistor Rac = 5 mOhm -> Effective input current = 2 x IIN_HOST register value:
 #       0x0CC0 (3264) x 2 = 6528 mA (~127 W DC @ 19.5 V; EC stock 135 W profile)
-#       0x1000 (4096) x 2 = 8192 mA (~160 W DC @ 19.5 V; default 160W profile)
-#       0x1100 (4352) x 2 = 8704 mA (~170 W DC @ 19.5 V; optional 170W profile, leaves ~10 W OCP margin on 180 W bricks)
-#       0x1200 (4608) x 2 = 9216 mA (~180 W DC @ 19.5 V; optional 180W profile, for 230 W barrel adapters)
+#       0x0F00 (3840) x 2 = 7680 mA (~150 W DC @ 19.5 V; 150W conservative profile, min 180 W brick)
+#       0x1000 (4096) x 2 = 8192 mA (~160 W DC @ 19.5 V; 160W balanced default, min 180 W brick)
+#       0x1100 (4352) x 2 = 8704 mA (~170 W DC @ 19.5 V; 170W max for 180 W bricks / slim ANV16S-71)
+#       0x1200 (4608) x 2 = 9216 mA (~180 W DC @ 19.5 V; 180W max cap, REQUIRES 230 W barrel brick)
+#   - Hard ceiling = 0x1200 (~180 W DC). Profiles >180 W (e.g. 230 W) are strictly blocked to protect
+#     135 W-class motherboard DC-in stages, input MOSFETs, and Rac sense resistors.
 #   - AC presence is read from Windows GetSystemPowerStatus() (ACLine=1).
 #   - EC[0x04] stays at stock 0x06 (EC's stock 135 W barrel profile, NOT a wattage sensor)
 #     so EC never drops to the ~60 W fallback.
-#   - EC timer refreshes 0x3F back to 0x0CC0 periodically (~4-5 s on KH62H, ~5.4-7.9 s on $KH63U);
-#     fixed 150 ms active polling + atomic Burst SMBus bridge + write readback verification keeps it raised cleanly.
 
 param(
-    [string]$ConfigPath = "C:\ProgramData\SmbusIinFix\config.json",
+    [string]$ConfigPath = "",
     [switch]$DiagnosticOnly,
     [switch]$Force
 )
 
 $ErrorActionPreference = "Stop"
-$ScriptVersion = "0.3.0"
+$ScriptVersion       = "0.3.1-fork"
+$UpstreamBaseVersion = "0.3.0"
 
 $InstallDir     = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+if (-not $ConfigPath) {
+    $ConfigPath = Join-Path $InstallDir "config.json"
+}
 $BlobPath       = Join-Path $InstallDir "LpcACPIEC.bin"
 $LogFile        = Join-Path $InstallDir "smbus_iin_daemon.log"
 $PidFile        = Join-Path $InstallDir "smbus_iin_daemon.pid"
 $StopFlagFile   = Join-Path $InstallDir "stop.flag"
+$ProcessStartUtc = (Get-Process -Id $PID).StartTime.ToUniversalTime()
 
 # Hardware constants (Compal EC SMPR / TI BQ24780S with 5 mOhm Rac)
 [byte]$SmbusChannel    = 0x00
@@ -46,7 +52,7 @@ $StopFlagFile   = Join-Path $InstallDir "stop.flag"
 [uint16]$ExpectedDevId = 0x0038
 [byte]$ExpectedEc04    = 0x06
 
-# Hard safety bounds for 5 mOhm shunt (0x0C00 = 6144 mA / ~120 W .. 0x1200 = 9216 mA / ~180 W @ 19.5 V)
+# Absolute hard safety bounds for 5 mOhm shunt (never allow > 0x1200 / ~180 W DC)
 [uint16]$MinSafeTarget = 0x0C00
 [uint16]$MaxSafeTarget = 0x1200
 [uint16]$MinStockRead  = 0x0800
@@ -54,6 +60,8 @@ $StopFlagFile   = Join-Path $InstallDir "stop.flag"
 
 # Retry, verification, and periodic telemetry settings
 $DefaultPollMs       = 150
+$MinPollMs           = 50
+$MaxPollMs           = 2000
 $MaxReadRetries      = 5
 $ReadRetryDelayMs    = 25
 $MaxWriteVerifyTries = 3
@@ -68,13 +76,16 @@ function Write-Log {
     param([string]$Message, [string]$Level = "INFO")
     $ts = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss.fff")
     $line = "$ts [$Level] $Message"
-    try {
-        if ((Test-Path $LogFile) -and ((Get-Item $LogFile).Length -gt 524288)) {
-            $oldLog = Join-Path $InstallDir "smbus_iin_daemon.old.log"
-            Move-Item -Path $LogFile -Destination $oldLog -Force -ErrorAction SilentlyContinue
-        }
-        Add-Content -Path $LogFile -Value $line -ErrorAction SilentlyContinue
-    } catch { }
+    # In -DiagnosticOnly mode, write ONLY to console so -Action Status does not pollute daemon history or contend on the log file
+    if (-not $DiagnosticOnly) {
+        try {
+            if ((Test-Path $LogFile) -and ((Get-Item $LogFile).Length -gt 524288)) {
+                $oldLog = Join-Path $InstallDir "smbus_iin_daemon.old.log"
+                Move-Item -Path $LogFile -Destination $oldLog -Force -ErrorAction SilentlyContinue
+            }
+            Add-Content -Path $LogFile -Value $line -ErrorAction SilentlyContinue
+        } catch { }
+    }
     if ($WriteToConsole) {
         # Use Write-Host (never Write-Output) so log lines never pollute function return pipelines
         Write-Host $line
@@ -87,22 +98,46 @@ function Get-AcerNitroVariantInfo {
     $prodName  = ""
     $boardProd = ""
     $biosVer   = ""
+
+    # Fast, boot-safe Registry SMBIOS lookup (works even if WMI/Winmgmt is still starting or unavailable)
     try {
-        $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue
-        if ($cs) { $csModel = [string]$cs.Model; $csSku = [string]$cs.SystemSKUNumber }
+        $regBios = Get-ItemProperty -Path "HKLM:\HARDWARE\DESCRIPTION\System\BIOS" -ErrorAction SilentlyContinue
+        if ($regBios) {
+            if ($regBios.SystemProductName) { $csModel   = [string]$regBios.SystemProductName; $prodName = $csModel }
+            if ($regBios.SystemSKU)         { $csSku     = [string]$regBios.SystemSKU }
+            if ($regBios.BaseBoardProduct)  { $boardProd = [string]$regBios.BaseBoardProduct }
+            if ($regBios.BIOSVersion)       { $biosVer   = [string]$regBios.BIOSVersion }
+        }
     } catch { }
-    try {
-        $csp = Get-CimInstance -ClassName Win32_ComputerSystemProduct -ErrorAction SilentlyContinue
-        if ($csp) { $prodName = [string]$csp.Name }
-    } catch { }
-    try {
-        $bb = Get-CimInstance -ClassName Win32_BaseBoard -ErrorAction SilentlyContinue
-        if ($bb) { $boardProd = [string]$bb.Product }
-    } catch { }
-    try {
-        $bios = Get-CimInstance -ClassName Win32_BIOS -ErrorAction SilentlyContinue
-        if ($bios) { $biosVer = [string]$bios.SMBIOSBIOSVersion }
-    } catch { }
+
+    # Fallback to CIM/WMI only for any missing fields
+    if (-not $csModel -or -not $csSku) {
+        try {
+            $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue
+            if ($cs) {
+                if (-not $csModel) { $csModel = [string]$cs.Model }
+                if (-not $csSku)   { $csSku   = [string]$cs.SystemSKUNumber }
+            }
+        } catch { }
+    }
+    if (-not $prodName) {
+        try {
+            $csp = Get-CimInstance -ClassName Win32_ComputerSystemProduct -ErrorAction SilentlyContinue
+            if ($csp) { $prodName = [string]$csp.Name }
+        } catch { }
+    }
+    if (-not $boardProd) {
+        try {
+            $bb = Get-CimInstance -ClassName Win32_BaseBoard -ErrorAction SilentlyContinue
+            if ($bb) { $boardProd = [string]$bb.Product }
+        } catch { }
+    }
+    if (-not $biosVer) {
+        try {
+            $bios = Get-CimInstance -ClassName Win32_BIOS -ErrorAction SilentlyContinue
+            if ($bios) { $biosVer = [string]$bios.SMBIOSBIOSVersion }
+        } catch { }
+    }
 
     $combined = "$csModel $prodName $csSku $boardProd"
     $variant = ""
@@ -118,6 +153,22 @@ function Get-AcerNitroVariantInfo {
     }
 }
 
+function Get-SmbusModelGuidance {
+    param([string]$Variant)
+    $table = @{
+        "ANV16-42"  = @{ Chassis = "16-inch Standard (AMD Hawk/Krackan, KH62H/KH62K)"; GpuTgp = "up to 95W"; StockBrick = "135W"; RecommendedProfile = "160W"; MaxSafeWord = [uint16]0x1200; Max180BrickWord = [uint16]0x1100; SlimChassis = $false }
+        "ANV16-61"  = @{ Chassis = "16-inch Standard (AMD Strix/Krackan, KH62H/KH62K)"; GpuTgp = "85-95W"; StockBrick = "135W"; RecommendedProfile = "160W"; MaxSafeWord = [uint16]0x1200; Max180BrickWord = [uint16]0x1100; SlimChassis = $false }
+        "ANV17-41"  = @{ Chassis = "17-inch Standard (AMD Hawk/Krackan, KH62H/KH62K)"; GpuTgp = "85-95W"; StockBrick = "135W"; RecommendedProfile = "160W"; MaxSafeWord = [uint16]0x1200; Max180BrickWord = [uint16]0x1100; SlimChassis = $false }
+        "ANV17-61"  = @{ Chassis = "17-inch Standard (AMD Strix/Krackan, KH62H/KH62K)"; GpuTgp = "85-95W"; StockBrick = "135W"; RecommendedProfile = "160W"; MaxSafeWord = [uint16]0x1200; Max180BrickWord = [uint16]0x1100; SlimChassis = $false }
+        "ANV16-71"  = @{ Chassis = "16-inch Standard (Intel Raptor Lake-HX, KH62T)"; GpuTgp = "85W"; StockBrick = "135W"; RecommendedProfile = "160W"; MaxSafeWord = [uint16]0x1200; Max180BrickWord = [uint16]0x1100; SlimChassis = $false }
+        "ANV16S-71" = @{ Chassis = "16-inch SLIM 20mm (Intel Core H, KH63U)"; GpuTgp = "85W"; StockBrick = "135W"; RecommendedProfile = "160W"; MaxSafeWord = [uint16]0x1100; Max180BrickWord = [uint16]0x1100; SlimChassis = $true }
+    }
+    if ($Variant -and $table.ContainsKey($Variant)) {
+        return $table[$Variant]
+    }
+    return @{ Chassis = "Unlisted / Custom Compal"; GpuTgp = "Unknown"; StockBrick = "135W"; RecommendedProfile = "160W"; MaxSafeWord = [uint16]0x1100; Max180BrickWord = [uint16]0x1100; SlimChassis = $false }
+}
+
 function Assert-SmbusVariantCompatibility {
     param([bool]$AllowOverride = $false, [bool]$IsReadOnlyDiag = $false)
     $info = Get-AcerNitroVariantInfo
@@ -129,7 +180,7 @@ function Assert-SmbusVariantCompatibility {
     $useActp    = @("ANV15-41", "ANV15-42", "ANV15-A31", "ANV16S-41", "ANV16S-61", "ANV15-51", "ANV15-52", "ANV16-72", "ANV17-I31")
     $factory180 = @("ANV16-A31")
 
-    if ($info.Variant -in $supported) { return }
+    if ($info.Variant -in $supported) { return $info }
 
     $reason = if ($info.Variant -in $useHook) {
         "Detected $($info.Variant) (Compal ProjectHookDxe). Use ProjectHookFix instead of SmbusIinFix!"
@@ -143,8 +194,10 @@ function Assert-SmbusVariantCompatibility {
 
     if ($AllowOverride) {
         Write-Log ("VARIANT OVERRIDE (-Force / AllowUnsupportedModel): " + $reason) "WARN"
+        return $info
     } elseif ($IsReadOnlyDiag) {
         Write-Log ("VARIANT WARNING (read-only diagnostic): " + $reason) "WARN"
+        return $info
     } else {
         throw ("VARIANT SAFETY ABORT: " + $reason + " Pass -Force (or set AllowUnsupportedModel=true in config.json) only if you have verified TI BQ24780S + 5 mOhm SMPR compatibility.")
     }
@@ -155,6 +208,17 @@ function Format-ApproxWatts {
     $effMa = ([int]$WordVal) * 2
     $watts = [Math]::Round(($effMa * 19.5) / 1000.0)
     return ("{0} mA @ 5mOhm, ~{1} W @ 19.5V" -f $effMa, $watts)
+}
+
+function Get-ProfileNameFromWord {
+    param([uint16]$WordVal, [string]$FallbackName)
+    switch ($WordVal) {
+        0x0F00 { return "150W" }
+        0x1000 { return "160W" }
+        0x1100 { return "170W" }
+        0x1200 { return "180W" }
+        default { return $FallbackName }
+    }
 }
 
 function Test-IsAdministrator {
@@ -178,6 +242,7 @@ function New-SharedMutex {
 }
 
 function Get-PawnIoDllPath {
+    # Prefer official system PawnIO installation paths before any local folder copy
     $reg = Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO" -Name InstallLocation -ErrorAction SilentlyContinue
     if ($reg -and $reg.InstallLocation) {
         $p = Join-Path $reg.InstallLocation "PawnIOLib.dll"
@@ -185,10 +250,10 @@ function Get-PawnIoDllPath {
     }
     $pf86 = ${env:ProgramFiles(x86)}
     $candidates = @(
-        (Join-Path $InstallDir "PawnIOLib.dll"),
         (Join-Path $env:ProgramFiles "PawnIO\PawnIOLib.dll"),
         (Join-Path $pf86 "PawnIO\PawnIOLib.dll"),
-        "C:\Program Files\PawnIO\PawnIOLib.dll"
+        "C:\Program Files\PawnIO\PawnIOLib.dll",
+        (Join-Path $InstallDir "PawnIOLib.dll")
     )
     foreach ($c in $candidates) {
         if ($c -and (Test-Path $c)) { return $c }
@@ -197,67 +262,144 @@ function Get-PawnIoDllPath {
 }
 
 function Ensure-LpcAcpiEcBlob {
-    if (Test-Path $BlobPath) { return }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $subBin = Get-ChildItem -Path $InstallDir -Filter "LpcACPIEC.bin" -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($subBin) {
-        Copy-Item -Path $subBin.FullName -Destination $BlobPath -Force
-        return
-    }
-    Write-Log "LpcACPIEC.bin not found locally; downloading official signed module (0.2.12)..."
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    $zipUrl = "https://github.com/namazso/PawnIO.Modules/releases/download/0.2.12/release_0_2_12.zip"
-    $tmpZip = Join-Path $env:TEMP ("PawnIO_Modules_" + [Guid]::NewGuid().ToString("N") + ".zip")
-    try {
-        Invoke-WebRequest -Uri $zipUrl -OutFile $tmpZip -UseBasicParsing -TimeoutSec 30
-        $zip = [System.IO.Compression.ZipFile]::OpenRead($tmpZip)
-        try {
-            $entry = $zip.Entries | Where-Object { $_.Name -eq "LpcACPIEC.bin" } | Select-Object -First 1
-            if (-not $entry) { throw "LpcACPIEC.bin not found in downloaded archive." }
-            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $BlobPath, $true)
-        } finally {
-            $zip.Dispose()
+
+    if (-not (Test-Path $BlobPath)) {
+        $subBin = Get-ChildItem -Path $InstallDir -Filter "LpcACPIEC.bin" -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($subBin) {
+            Copy-Item -Path $subBin.FullName -Destination $BlobPath -Force
         }
-    } finally {
-        Remove-Item -Path $tmpZip -Force -ErrorAction SilentlyContinue
     }
+
+    if (-not (Test-Path $BlobPath)) {
+        $localZips = Get-ChildItem -Path $InstallDir -Filter "*.zip" -File -ErrorAction SilentlyContinue
+        foreach ($zf in $localZips) {
+            try {
+                $zip = [System.IO.Compression.ZipFile]::OpenRead($zf.FullName)
+                try {
+                    $entry = $zip.Entries | Where-Object { $_.Name -eq "LpcACPIEC.bin" } | Select-Object -First 1
+                    if ($entry) {
+                        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $BlobPath, $true)
+                        break
+                    }
+                } finally {
+                    $zip.Dispose()
+                }
+            } catch { }
+        }
+    }
+
+    if (-not (Test-Path $BlobPath)) {
+        Write-Log "LpcACPIEC.bin not found locally; downloading official signed module from namazso/PawnIO.Modules..."
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $downloadUrl = $null
+        $isDirectBin = $false
+
+        try {
+            $release = Invoke-RestMethod -Uri "https://api.github.com/repos/namazso/PawnIO.Modules/releases/latest" `
+                -Headers @{ "User-Agent" = "SmbusIinFix/$ScriptVersion" } -UseBasicParsing -TimeoutSec 15
+            $binAsset = $release.assets | Where-Object { $_.name -eq "LpcACPIEC.bin" } | Select-Object -First 1
+            if ($binAsset -and $binAsset.browser_download_url) {
+                $downloadUrl = [string]$binAsset.browser_download_url
+                $isDirectBin = $true
+            } else {
+                $zipAsset = $release.assets | Where-Object { $_.name -like "*.zip" } | Select-Object -First 1
+                if ($zipAsset -and $zipAsset.browser_download_url) {
+                    $downloadUrl = [string]$zipAsset.browser_download_url
+                }
+            }
+        } catch {
+            Write-Log ("PawnIO.Modules GitHub API lookup failed, using fallback 0.2.12 URL: " + $_.Exception.Message) "WARN"
+        }
+
+        if (-not $downloadUrl) {
+            $downloadUrl = "https://github.com/namazso/PawnIO.Modules/releases/download/0.2.12/release_0_2_12.zip"
+        }
+
+        if ($isDirectBin) {
+            Invoke-WebRequest -Uri $downloadUrl -OutFile $BlobPath -UseBasicParsing -TimeoutSec 30
+        } else {
+            $tmpZip = Join-Path $env:TEMP ("PawnIO_Modules_" + [Guid]::NewGuid().ToString("N") + ".zip")
+            try {
+                Invoke-WebRequest -Uri $downloadUrl -OutFile $tmpZip -UseBasicParsing -TimeoutSec 30
+                $zip = [System.IO.Compression.ZipFile]::OpenRead($tmpZip)
+                try {
+                    $entry = $zip.Entries | Where-Object { $_.Name -eq "LpcACPIEC.bin" } | Select-Object -First 1
+                    if (-not $entry) { throw "LpcACPIEC.bin not found in downloaded archive." }
+                    [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $BlobPath, $true)
+                } finally {
+                    $zip.Dispose()
+                }
+            } finally {
+                Remove-Item -Path $tmpZip -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+
+    $bytes = [System.IO.File]::ReadAllBytes($BlobPath)
+    if ($bytes.Length -lt 64) {
+        throw "LpcACPIEC.bin is too small/corrupt ($($bytes.Length) bytes)."
+    }
+    if ($bytes[0] -eq 0x50 -and $bytes[1] -eq 0x4B) {
+        throw "LpcACPIEC.bin appears to be a .zip file (PK header), not the extracted .bin module."
+    }
+    return ,$bytes
 }
 
 function Read-Config {
-    param([string]$Path)
+    param(
+        [string]$Path,
+        [hashtable]$ModelGuidance = $null,
+        [bool]$ForceOverride = $false
+    )
     $cfg = @{
-        Profile               = "160W"
-        TargetWord            = [uint16]0x1000
-        PollIntervalMs        = $DefaultPollMs
-        StandbyIntervalMs     = 1500
-        AllowUnsupportedModel = $false
+        Profile                = "160W"
+        TargetWord             = [uint16]0x1000
+        PollIntervalMs         = $DefaultPollMs
+        StandbyIntervalMs      = 1500
+        AllowUnsupportedModel  = $false
+        AllowHighPowerOverride = $false
     }
     if (Test-Path $Path) {
         $raw = Get-Content -Path $Path -Raw | ConvertFrom-Json
-        if ($raw.Profile) { $cfg.Profile = [string]$raw.Profile }
+        if ($raw.Profile) { $cfg.Profile = ([string]$raw.Profile).Trim() }
         if ($null -ne $raw.TargetWord) {
-            if ($raw.TargetWord -is [string] -and $raw.TargetWord.StartsWith("0x", [System.StringComparison]::OrdinalIgnoreCase)) {
-                $cfg.TargetWord = [uint16][Convert]::ToUInt16($raw.TargetWord, 16)
+            if ($raw.TargetWord -is [string]) {
+                $tw = $raw.TargetWord.Trim()
+                if ($tw.StartsWith("0x", [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $cfg.TargetWord = [uint16][Convert]::ToUInt16($tw, 16)
+                } else {
+                    $cfg.TargetWord = [uint16]$tw
+                }
             } else {
                 $cfg.TargetWord = [uint16]$raw.TargetWord
             }
         }
-        if ($null -ne $raw.PollIntervalMs)        { $cfg.PollIntervalMs        = [int]$raw.PollIntervalMs }
-        if ($null -ne $raw.StandbyIntervalMs)     { $cfg.StandbyIntervalMs     = [int]$raw.StandbyIntervalMs }
-        if ($null -ne $raw.AllowUnsupportedModel) { $cfg.AllowUnsupportedModel = [bool]$raw.AllowUnsupportedModel }
+        if ($null -ne $raw.PollIntervalMs)         { $cfg.PollIntervalMs         = [int]$raw.PollIntervalMs }
+        if ($null -ne $raw.StandbyIntervalMs)      { $cfg.StandbyIntervalMs      = [int]$raw.StandbyIntervalMs }
+        if ($null -ne $raw.AllowUnsupportedModel)  { $cfg.AllowUnsupportedModel  = [bool]$raw.AllowUnsupportedModel }
+        if ($null -ne $raw.AllowHighPowerOverride) { $cfg.AllowHighPowerOverride = [bool]$raw.AllowHighPowerOverride }
     }
 
+    # Legacy v0.2.0 migration ("180W" label used to map to 0x1100 -> real 170W)
     if ($cfg.Profile -eq "180W" -and $cfg.TargetWord -eq [uint16]0x1100) {
         $cfg.Profile = "170W"
     }
+    # Normalize known standard words so Profile label always matches TargetWord
+    $cfg.Profile = Get-ProfileNameFromWord -WordVal $cfg.TargetWord -FallbackName $cfg.Profile
 
     if (([int]$cfg.TargetWord -band 0x003F) -ne 0) {
         throw ("Invalid TargetWord 0x{0:X4}: lower 6 bits must be 0." -f $cfg.TargetWord)
     }
     if ($cfg.TargetWord -lt $MinSafeTarget -or $cfg.TargetWord -gt $MaxSafeTarget) {
-        throw ("TargetWord 0x{0:X4} is outside safe 5 mOhm shunt range (0x{1:X4}..0x{2:X4})." -f $cfg.TargetWord, $MinSafeTarget, $MaxSafeTarget)
+        throw ("TargetWord 0x{0:X4} is outside hard safe 5 mOhm shunt range (0x{1:X4}..0x{2:X4}, max ~180 W DC)." -f $cfg.TargetWord, $MinSafeTarget, $MaxSafeTarget)
     }
-    if ($cfg.PollIntervalMs -lt 25 -or $cfg.PollIntervalMs -gt 2000) {
+    if ($ModelGuidance -and ($cfg.TargetWord -gt $ModelGuidance.MaxSafeWord)) {
+        if (-not ($ForceOverride -or $cfg.AllowHighPowerOverride)) {
+            throw ("TargetWord 0x{0:X4} exceeds model safe recommendation 0x{1:X4} for {2}. Set AllowHighPowerOverride=true (or reinstall with -Force) only with a 230 W adapter and active cooling." -f $cfg.TargetWord, $ModelGuidance.MaxSafeWord, $ModelGuidance.Chassis)
+        }
+    }
+    if ($cfg.PollIntervalMs -lt $MinPollMs -or $cfg.PollIntervalMs -gt $MaxPollMs) {
         $cfg.PollIntervalMs = $DefaultPollMs
     }
     if ($cfg.StandbyIntervalMs -lt 500 -or $cfg.StandbyIntervalMs -gt 10000) {
@@ -266,27 +408,56 @@ function Read-Config {
     return $cfg
 }
 
+function Clear-StaleStartupStopFlag {
+    if (-not (Test-Path $StopFlagFile)) { return }
+    try {
+        $item = Get-Item -Path $StopFlagFile -ErrorAction Stop
+        # Clear stale stop.flag left over before this process started; preserve fresh stop signals
+        if ($item.LastWriteTimeUtc -lt $ProcessStartUtc.AddSeconds(-2)) {
+            Remove-Item -Path $StopFlagFile -Force -ErrorAction SilentlyContinue
+        }
+    } catch { }
+}
+
+function Test-StopRequested {
+    # Once startup stale-flag cleanup has run, any stop.flag is always honored unconditionally (immune to NTP backward jumps)
+    return (Test-Path $StopFlagFile)
+}
+
 if (-not (Test-IsAdministrator)) {
     Write-Log "Administrator / SYSTEM privileges are required." "ERROR"
     exit 10
 }
 
-$libPath = Get-PawnIoDllPath
-if (-not $libPath) {
-    Write-Log "PawnIOLib.dll not found. Install PawnIO from https://pawnio.eu first." "ERROR"
-    exit 11
+# Read initial config, verify laptop variant, locate PawnIO, and load LpcACPIEC.bin inside try/catch so headless SYSTEM startup errors are always logged
+try {
+    if (-not $DiagnosticOnly) { Clear-StaleStartupStopFlag }
+    $preCfg        = Read-Config -Path $ConfigPath -ForceOverride:$Force.IsPresent
+    $variantInfo   = Assert-SmbusVariantCompatibility -AllowOverride:($Force.IsPresent -or $preCfg.AllowUnsupportedModel) -IsReadOnlyDiag:$DiagnosticOnly.IsPresent
+    $modelGuidance = Get-SmbusModelGuidance -Variant $variantInfo.Variant
+    $cfg           = Read-Config -Path $ConfigPath -ModelGuidance $modelGuidance -ForceOverride:$Force.IsPresent
+    $cfgLastWrite  = if (Test-Path $ConfigPath) { (Get-Item $ConfigPath).LastWriteTimeUtc } else { [DateTime]::MinValue }
+
+    $libPath = Get-PawnIoDllPath
+    if (-not $libPath) {
+        Write-Log "PawnIOLib.dll not found. Install PawnIO from https://pawnio.eu first." "ERROR"
+        exit 11
+    }
+
+    $blobBytes = Ensure-LpcAcpiEcBlob
+} catch {
+    Write-Log ("FATAL (startup): " + $_.Exception.Message) "ERROR"
+    exit 1
 }
 
-Ensure-LpcAcpiEcBlob
-$blobBytes = [System.IO.File]::ReadAllBytes($BlobPath)
-
-if (-not ("SmbusIinEcBridgeV3" -as [type])) {
+if (-not ("SmbusIinEcBridgeV4" -as [type])) {
     $cs = @"
 using System;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
 
-public sealed class SmbusIinEcBridgeV3 : IDisposable {
+public sealed class SmbusIinEcBridgeV4 : IDisposable {
     [DllImport(@"$libPath", EntryPoint="pawnio_open_win32", CallingConvention=CallingConvention.StdCall)]
     private static extern int PawnOpen(out IntPtr handle);
     [DllImport(@"$libPath", EntryPoint="pawnio_load_win32", CallingConvention=CallingConvention.StdCall)]
@@ -296,6 +467,14 @@ public sealed class SmbusIinEcBridgeV3 : IDisposable {
         ulong[] inBuf, UIntPtr inSize, ulong[] outBuf, UIntPtr outSize, out UIntPtr retSize);
     [DllImport(@"$libPath", EntryPoint="pawnio_close_win32", CallingConvention=CallingConvention.StdCall)]
     private static extern int PawnClose(IntPtr handle);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PowerSnapshot {
+        public int ACLineStatus;
+        public byte BatteryFlag;
+        public byte BatteryPercent;
+        public bool IsCharging;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct SYSTEM_POWER_STATUS {
@@ -310,8 +489,11 @@ public sealed class SmbusIinEcBridgeV3 : IDisposable {
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS status);
 
-    private static readonly byte[] ReadAddrs  = new byte[] { 0x64, 0x65, 0x61, 0x62, 0x63, 0x88, 0x84, 0x60 };
-    private static readonly byte[] WriteAddrs = new byte[] { 0x61, 0x62, 0x63, 0x88, 0x84, 0x64, 0x65, 0x60 };
+    private static readonly byte[] ReadAddrs      = new byte[] { 0x64, 0x65, 0x61, 0x62, 0x63, 0x88, 0x84, 0x60 };
+    private static readonly byte[] WriteAddrs     = new byte[] { 0x61, 0x62, 0x63, 0x88, 0x84, 0x64, 0x65, 0x60 };
+    private static readonly byte[] SmStatusAddrs  = new byte[] { 0x60, 0x61 };
+    private static readonly byte[] SmReadOutAddrs = new byte[] { 0x62, 0x63, 0x64, 0x65 };
+    private static readonly byte[] SmEchoAddrs    = new byte[] { 0x62, 0x63 };
 
     private IntPtr _h = IntPtr.Zero;
     private readonly ulong[] _in1 = new ulong[1];
@@ -319,7 +501,13 @@ public sealed class SmbusIinEcBridgeV3 : IDisposable {
     private readonly ulong[] _out1 = new ulong[1];
     private readonly UIntPtr _sz1 = new UIntPtr(1);
     private readonly UIntPtr _sz2 = new UIntPtr(2);
+    private readonly byte[] _buf2 = new byte[2];
+    private readonly byte[] _buf4 = new byte[4];
+    private readonly byte[] _readVals  = new byte[8];
+    private readonly byte[] _writeVals = new byte[8];
+
     public byte LastStatus { get; private set; }
+    public bool IsOpen { get { return _h != IntPtr.Zero; } }
 
     public static int GetAcLineStatus() {
         SYSTEM_POWER_STATUS s;
@@ -327,7 +515,27 @@ public sealed class SmbusIinEcBridgeV3 : IDisposable {
         return (int)s.ACLineStatus;
     }
 
+    public static PowerSnapshot GetPowerSnapshot() {
+        PowerSnapshot snap = new PowerSnapshot();
+        SYSTEM_POWER_STATUS s;
+        if (!GetSystemPowerStatus(out s)) {
+            snap.ACLineStatus = -1;
+            snap.BatteryFlag = 0xFF;
+            snap.BatteryPercent = 0xFF;
+            snap.IsCharging = false;
+            return snap;
+        }
+        snap.ACLineStatus = (int)s.ACLineStatus;
+        snap.BatteryFlag = s.BatteryFlag;
+        snap.BatteryPercent = s.BatteryLifePercent;
+        snap.IsCharging = (s.BatteryFlag != 0xFF) && ((s.BatteryFlag & 0x08) != 0);
+        return snap;
+    }
+
     public void OpenAndLoad(byte[] blob) {
+        if (blob == null || blob.Length < 64) {
+            throw new ArgumentException("LpcACPIEC.bin blob is null or too small.");
+        }
         Dispose();
         IntPtr h;
         int hr = PawnOpen(out h);
@@ -349,7 +557,14 @@ public sealed class SmbusIinEcBridgeV3 : IDisposable {
         }
     }
 
+    private void EnsureHandle() {
+        if (_h == IntPtr.Zero) {
+            throw new InvalidOperationException("PawnIO handle is not open.");
+        }
+    }
+
     private byte ReadPort(ushort port) {
+        EnsureHandle();
         _in1[0] = port;
         UIntPtr ret;
         int hr = PawnExecute(_h, "ioctl_pio_read", _in1, _sz1, _out1, _sz1, out ret);
@@ -358,6 +573,7 @@ public sealed class SmbusIinEcBridgeV3 : IDisposable {
     }
 
     private void WritePort(ushort port, byte val) {
+        EnsureHandle();
         _in2[0] = port; _in2[1] = val;
         UIntPtr ret;
         int hr = PawnExecute(_h, "ioctl_pio_write", _in2, _sz2, _out1, UIntPtr.Zero, out ret);
@@ -382,63 +598,87 @@ public sealed class SmbusIinEcBridgeV3 : IDisposable {
         return false;
     }
 
+    private void DrainObf() {
+        for (int i = 0; i < 4; i++) {
+            byte s = ReadPort(0x66);
+            LastStatus = s;
+            if ((s & 0x01) == 0) return;
+            ReadPort(0x62);
+        }
+    }
+
+    private bool BeginBurst() {
+        if (!WaitIbfClear(800)) return false;
+        WritePort(0x66, 0x82);
+        if (WaitObfSet(100)) ReadPort(0x62);
+        return true;
+    }
+
+    private void ExitBurstSafe() {
+        try {
+            if (_h != IntPtr.Zero && WaitIbfClear(400)) {
+                WritePort(0x66, 0x83);
+                WaitIbfClear(400);
+            }
+        } catch { }
+    }
+
     public int ReadEcRam(byte addr) {
         ThreadPriority prev = Thread.CurrentThread.Priority;
         try {
             Thread.CurrentThread.Priority = ThreadPriority.Highest;
             for (int attempt = 1; attempt <= 20; attempt++) {
                 bool useBurst = (attempt % 2) == 1;
-                if ((ReadPort(0x66) & 0x01) != 0) ReadPort(0x62);
-                if (useBurst) {
+                bool inBurst = false;
+                try {
+                    DrainObf();
+                    if (useBurst) {
+                        if (!BeginBurst()) continue;
+                        inBurst = true;
+                    }
                     if (!WaitIbfClear(800)) continue;
-                    WritePort(0x66, 0x82);
-                    if (WaitObfSet(80)) ReadPort(0x62);
+                    WritePort(0x66, 0x80);
+                    if (!WaitIbfClear(800)) continue;
+                    WritePort(0x62, addr);
+                    if (WaitObfSet(1200)) {
+                        return ReadPort(0x62);
+                    }
+                } finally {
+                    if (inBurst) ExitBurstSafe();
                 }
-                if (!WaitIbfClear(800)) { if (useBurst) { WaitIbfClear(200); WritePort(0x66, 0x83); } continue; }
-                WritePort(0x66, 0x80);
-                if (!WaitIbfClear(800)) { if (useBurst) { WaitIbfClear(200); WritePort(0x66, 0x83); } continue; }
-                WritePort(0x62, addr);
-                if (WaitObfSet(1200)) {
-                    byte val = ReadPort(0x62);
-                    if (useBurst) { WaitIbfClear(400); WritePort(0x66, 0x83); }
-                    return val;
-                }
-                if (useBurst) { WaitIbfClear(400); WritePort(0x66, 0x83); }
             }
             return -1;
         } finally { Thread.CurrentThread.Priority = prev; }
     }
 
-    public int ReadEcRamPair(byte addr0, byte addr1) {
+    public bool ReadEcRamBlock(byte[] addrs, byte[] dest) {
         ThreadPriority prev = Thread.CurrentThread.Priority;
         try {
             Thread.CurrentThread.Priority = ThreadPriority.Highest;
             for (int attempt = 1; attempt <= 12; attempt++) {
                 bool useBurst = (attempt % 2) == 1;
-                if ((ReadPort(0x66) & 0x01) != 0) ReadPort(0x62);
-                if (useBurst) {
-                    if (!WaitIbfClear(800)) continue;
-                    WritePort(0x66, 0x82);
-                    if (WaitObfSet(80)) ReadPort(0x62);
+                bool inBurst = false;
+                try {
+                    DrainObf();
+                    if (useBurst) {
+                        if (!BeginBurst()) continue;
+                        inBurst = true;
+                    }
+                    bool ok = true;
+                    for (int k = 0; k < addrs.Length; k++) {
+                        if (!WaitIbfClear(800)) { ok = false; break; }
+                        WritePort(0x66, 0x80);
+                        if (!WaitIbfClear(800)) { ok = false; break; }
+                        WritePort(0x62, addrs[k]);
+                        if (!WaitObfSet(1200)) { ok = false; break; }
+                        dest[k] = ReadPort(0x62);
+                    }
+                    if (ok) return true;
+                } finally {
+                    if (inBurst) ExitBurstSafe();
                 }
-                if (!WaitIbfClear(800)) { if (useBurst) { WaitIbfClear(200); WritePort(0x66, 0x83); } continue; }
-                WritePort(0x66, 0x80);
-                if (!WaitIbfClear(800)) { if (useBurst) { WaitIbfClear(200); WritePort(0x66, 0x83); } continue; }
-                WritePort(0x62, addr0);
-                if (!WaitObfSet(1200)) { if (useBurst) { WaitIbfClear(400); WritePort(0x66, 0x83); } continue; }
-                byte b0 = ReadPort(0x62);
-
-                if (!WaitIbfClear(800)) { if (useBurst) { WaitIbfClear(200); WritePort(0x66, 0x83); } continue; }
-                WritePort(0x66, 0x80);
-                if (!WaitIbfClear(800)) { if (useBurst) { WaitIbfClear(200); WritePort(0x66, 0x83); } continue; }
-                WritePort(0x62, addr1);
-                if (!WaitObfSet(1200)) { if (useBurst) { WaitIbfClear(400); WritePort(0x66, 0x83); } continue; }
-                byte b1 = ReadPort(0x62);
-
-                if (useBurst) { WaitIbfClear(400); WritePort(0x66, 0x83); }
-                return ((int)b1 << 8) | (int)b0;
             }
-            return -1;
+            return false;
         } finally { Thread.CurrentThread.Priority = prev; }
     }
 
@@ -447,20 +687,22 @@ public sealed class SmbusIinEcBridgeV3 : IDisposable {
         try {
             Thread.CurrentThread.Priority = ThreadPriority.Highest;
             for (int attempt = 1; attempt <= 10; attempt++) {
-                if ((ReadPort(0x66) & 0x01) != 0) ReadPort(0x62);
-                if (!WaitIbfClear(800)) continue;
-                WritePort(0x66, 0x82);
-                if (WaitObfSet(80)) ReadPort(0x62);
-                if (!WaitIbfClear(800)) { WaitIbfClear(200); WritePort(0x66, 0x83); continue; }
-                WritePort(0x66, 0x81);
-                if (!WaitIbfClear(800)) { WaitIbfClear(200); WritePort(0x66, 0x83); continue; }
-                WritePort(0x62, addr);
-                if (!WaitIbfClear(800)) { WaitIbfClear(200); WritePort(0x66, 0x83); continue; }
-                WritePort(0x62, val);
-                WaitIbfClear(800);
-                WritePort(0x66, 0x83);
-                WaitIbfClear(400);
-                return;
+                bool inBurst = false;
+                try {
+                    DrainObf();
+                    if (!BeginBurst()) continue;
+                    inBurst = true;
+                    if (!WaitIbfClear(800)) continue;
+                    WritePort(0x66, 0x81);
+                    if (!WaitIbfClear(800)) continue;
+                    WritePort(0x62, addr);
+                    if (!WaitIbfClear(800)) continue;
+                    WritePort(0x62, val);
+                    WaitIbfClear(800);
+                    return;
+                } finally {
+                    if (inBurst) ExitBurstSafe();
+                }
             }
             throw new Exception(string.Format("WriteEcRam(0x{0:X2},0x{1:X2}) failed (lastStatus=0x{2:X2})", addr, val, LastStatus));
         } finally { Thread.CurrentThread.Priority = prev; }
@@ -471,24 +713,25 @@ public sealed class SmbusIinEcBridgeV3 : IDisposable {
         try {
             Thread.CurrentThread.Priority = ThreadPriority.Highest;
             for (int attempt = 1; attempt <= 3; attempt++) {
-                if ((ReadPort(0x66) & 0x01) != 0) ReadPort(0x62);
-                if (!WaitIbfClear(800)) continue;
-                WritePort(0x66, 0x82);
-                if (WaitObfSet(80)) ReadPort(0x62);
-
-                bool ok = true;
-                for (int k = 0; k < addrs.Length; k++) {
-                    if (!WaitIbfClear(800)) { ok = false; break; }
-                    WritePort(0x66, 0x81);
-                    if (!WaitIbfClear(800)) { ok = false; break; }
-                    WritePort(0x62, addrs[k]);
-                    if (!WaitIbfClear(800)) { ok = false; break; }
-                    WritePort(0x62, vals[k]);
+                bool inBurst = false;
+                try {
+                    DrainObf();
+                    if (!BeginBurst()) continue;
+                    inBurst = true;
+                    bool ok = true;
+                    for (int k = 0; k < addrs.Length; k++) {
+                        if (!WaitIbfClear(800)) { ok = false; break; }
+                        WritePort(0x66, 0x81);
+                        if (!WaitIbfClear(800)) { ok = false; break; }
+                        WritePort(0x62, addrs[k]);
+                        if (!WaitIbfClear(800)) { ok = false; break; }
+                        WritePort(0x62, vals[k]);
+                    }
+                    WaitIbfClear(800);
+                    if (ok) return;
+                } finally {
+                    if (inBurst) ExitBurstSafe();
                 }
-                WaitIbfClear(800);
-                WritePort(0x66, 0x83);
-                WaitIbfClear(400);
-                if (ok) return;
             }
         } finally { Thread.CurrentThread.Priority = prev; }
 
@@ -498,65 +741,78 @@ public sealed class SmbusIinEcBridgeV3 : IDisposable {
     }
 
     private void WaitSmprIdle() {
-        for (int i = 0; i < 50; i++) {
+        Stopwatch sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < 250) {
             int v = ReadEcRam(0x60);
             if (v == 0x00) return;
-            Thread.Sleep(5);
+            if (sw.ElapsedMilliseconds < 2) {
+                Thread.Yield();
+            } else {
+                Thread.Sleep(1);
+            }
         }
         throw new Exception(string.Format("EC SMBus SMPR (0x60) stayed busy: 0x{0:X2}", ReadEcRam(0x60)));
     }
 
     private byte WaitSmstDone() {
-        for (int i = 0; i < 150; i++) {
-            int pair = ReadEcRamPair(0x60, 0x61);
-            if (pair >= 0) {
-                byte pr = (byte)(pair & 0xFF);
-                byte st = (byte)((pair >> 8) & 0xFF);
+        Stopwatch sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < 350) {
+            if (ReadEcRamBlock(SmStatusAddrs, _buf2)) {
+                byte pr = _buf2[0];
+                byte st = _buf2[1];
                 if (pr == 0x00 && (st & 0xDF) != 0) return st;
             }
-            Thread.Sleep(2);
+            // Brief yield during first ~2ms avoids a 15.6ms default OS sleep while holding Global\Access_EC
+            if (sw.ElapsedMilliseconds < 2) {
+                Thread.Yield();
+            } else {
+                Thread.Sleep(1);
+            }
         }
         int lastPr = ReadEcRam(0x60);
         int lastSt = ReadEcRam(0x61);
         throw new Exception(string.Format("EC SMBus timed out: SMPR(0x60)=0x{0:X2}, SMST(0x61)=0x{1:X2}", lastPr, lastSt));
     }
 
-    private void VerifyMailboxNotClobbered(byte slave, byte regCmd, string opName) {
-        int echo = ReadEcRamPair(0x62, 0x63);
-        if (echo >= 0) {
-            byte echoSlave = (byte)(echo & 0xFF);
-            byte echoReg   = (byte)((echo >> 8) & 0xFF);
-            if ((echoSlave != 0x00 && echoSlave != slave) || (echoReg != 0x00 && echoReg != regCmd)) {
-                throw new Exception(string.Format("SMBus {0} mailbox contention: expected slave=0x{1:X2}/reg=0x{2:X2}, observed slave=0x{3:X2}/reg=0x{4:X2}", opName, slave, regCmd, echoSlave, echoReg));
-            }
+    private static void CheckEcho(byte echoSlave, byte echoReg, byte slave, byte regCmd, string opName) {
+        if ((echoSlave != 0x00 && echoSlave != slave) || (echoReg != 0x00 && echoReg != regCmd)) {
+            throw new Exception(string.Format("SMBus {0} mailbox contention: expected slave=0x{1:X2}/reg=0x{2:X2}, observed slave=0x{3:X2}/reg=0x{4:X2}", opName, slave, regCmd, echoSlave, echoReg));
         }
     }
 
     public ushort ReadSmbusWord(byte ch, byte slave, byte regCmd) {
         WaitSmprIdle();
-        byte[] vals = new byte[] { 0x00, 0x00, 0x00, slave, regCmd, ch, 0x02, 0x09 };
-        WriteEcRamBatch(ReadAddrs, vals);
+        _readVals[0] = 0x00; _readVals[1] = 0x00; _readVals[2] = 0x00;
+        _readVals[3] = slave; _readVals[4] = regCmd; _readVals[5] = ch;
+        _readVals[6] = 0x02; _readVals[7] = 0x09;
+        WriteEcRamBatch(ReadAddrs, _readVals);
         byte st = WaitSmstDone();
         if (st != 0x80) {
             throw new Exception(string.Format("SMBus ReadWord failed: SMST=0x{0:X2} (ch={1}, slave=0x{2:X2}, reg=0x{3:X2})", st, ch, slave, regCmd));
         }
-        int word = ReadEcRamPair(0x64, 0x65);
-        if (word < 0) throw new Exception("Timeout reading SMD0 (0x64:0x65).");
-        VerifyMailboxNotClobbered(slave, regCmd, "ReadWord");
-        return (ushort)word;
+        // Single atomic 4-byte burst read for 0x62(slave), 0x63(reg), 0x64(lo), 0x65(hi)
+        if (!ReadEcRamBlock(SmReadOutAddrs, _buf4)) {
+            throw new Exception("Timeout reading SMBus response mailbox (0x62..0x65).");
+        }
+        CheckEcho(_buf4[0], _buf4[1], slave, regCmd, "ReadWord");
+        return (ushort)(((int)_buf4[3] << 8) | (int)_buf4[2]);
     }
 
     public void WriteSmbusWord(byte ch, byte slave, byte regCmd, ushort wordVal) {
         byte lo = (byte)(wordVal & 0xFF);
         byte hi = (byte)((wordVal >> 8) & 0xFF);
         WaitSmprIdle();
-        byte[] vals = new byte[] { 0x00, slave, regCmd, ch, 0x02, lo, hi, 0x08 };
-        WriteEcRamBatch(WriteAddrs, vals);
+        _writeVals[0] = 0x00; _writeVals[1] = slave; _writeVals[2] = regCmd;
+        _writeVals[3] = ch;   _writeVals[4] = 0x02;  _writeVals[5] = lo;
+        _writeVals[6] = hi;   _writeVals[7] = 0x08;
+        WriteEcRamBatch(WriteAddrs, _writeVals);
         byte st = WaitSmstDone();
         if (st != 0x80) {
             throw new Exception(string.Format("SMBus WriteWord failed: SMST=0x{0:X2} (ch={1}, slave=0x{2:X2}, reg=0x{3:X2}, val=0x{4:X4})", st, ch, slave, regCmd, wordVal));
         }
-        VerifyMailboxNotClobbered(slave, regCmd, "WriteWord");
+        if (ReadEcRamBlock(SmEchoAddrs, _buf2)) {
+            CheckEcho(_buf2[0], _buf2[1], slave, regCmd, "WriteWord");
+        }
     }
 }
 "@
@@ -581,7 +837,31 @@ if (-not $DiagnosticOnly) {
 }
 
 $ecMutex = New-SharedMutex -Name "Global\Access_EC"
-$bridge  = New-Object SmbusIinEcBridgeV3
+$bridge  = New-Object SmbusIinEcBridgeV4
+
+function Open-PawnIoWithRetry {
+    param([int]$MaxAttempts = 10, [int]$DelayMs = 2000)
+    $lastErr = $null
+    for ($i = 1; $i -le $MaxAttempts; $i++) {
+        try {
+            $bridge.OpenAndLoad($blobBytes)
+            if ($i -gt 1) {
+                Write-Log ("PawnIO driver initialized on attempt #{0}." -f $i)
+            }
+            return
+        } catch {
+            $lastErr = $_
+            if ($i -lt $MaxAttempts) {
+                Write-Log ("PawnIO open attempt #{0}/{1} failed ({2}); retrying in {3}ms..." -f $i, $MaxAttempts, $_.Exception.Message, $DelayMs) "WARN"
+                if ((-not $DiagnosticOnly) -and (Test-StopRequested)) {
+                    throw "Stop requested while waiting for PawnIO driver."
+                }
+                Start-Sleep -Milliseconds $DelayMs
+            }
+        }
+    }
+    throw $lastErr.Exception
+}
 
 function Invoke-WithEcLock {
     param([scriptblock]$Action, [int]$TimeoutMs = 1500)
@@ -641,18 +921,25 @@ function Invoke-SmbusReadWithRetry {
 
 function Invoke-WriteAndVerifyIin {
     param([uint16]$TargetWord)
-    $lastErr = $null
+    $lastErr      = $null
+    $lastReadback = [uint16]0
 
     for ($try = 1; $try -le $MaxWriteVerifyTries; $try++) {
+        $lastErr = $null
+        if ([SmbusIinEcBridgeV4]::GetAcLineStatus() -ne 1) {
+            return @{ Verified = $false; AcUnplugged = $true; Attempts = $try; Readback = [uint16]0 }
+        }
+
         try {
-            Invoke-WithEcLock -TimeoutMs 400 -Action {
+            Invoke-WithEcLock -TimeoutMs 500 -Action {
                 $bridge.WriteSmbusWord($SmbusChannel, $ChargerSlave, $RegIinHost, $TargetWord)
             }
             Start-Sleep -Milliseconds 10
 
             $rb = Invoke-SmbusReadWithRetry -Reg $RegIinHost -Validator { param($v) $v -eq $TargetWord } -Retries 2
+            $lastReadback = [uint16]$rb.Value
             if ($rb.Value -eq $TargetWord) {
-                return @{ Verified = $true; Attempts = $try; Readback = $rb.Value }
+                return @{ Verified = $true; AcUnplugged = $false; Attempts = $try; Readback = $rb.Value }
             }
             Write-Log ("Write verification mismatch on attempt #{0}: wrote 0x{1:X4}, read back 0x{2:X4}; retrying..." -f $try, $TargetWord, $rb.Value) "WARN"
         } catch {
@@ -667,12 +954,17 @@ function Invoke-WriteAndVerifyIin {
     if ($null -ne $lastErr) {
         throw $lastErr.Exception
     }
-    return @{ Verified = $false; Attempts = $MaxWriteVerifyTries; Readback = [uint16]0 }
+    return @{ Verified = $false; AcUnplugged = $false; Attempts = $MaxWriteVerifyTries; Readback = $lastReadback }
 }
 
 function Invoke-HardwareDiagnostic {
     param([switch]$RequireAcCheck)
-    $acLine = [SmbusIinEcBridgeV3]::GetAcLineStatus()
+    if (-not $bridge.IsOpen) {
+        Open-PawnIoWithRetry -MaxAttempts 5 -DelayMs 1000
+    }
+
+    $pwr    = [SmbusIinEcBridgeV4]::GetPowerSnapshot()
+    $acLine = $pwr.ACLineStatus
 
     $ec04 = -1
     for ($i = 1; $i -le 3; $i++) {
@@ -714,8 +1006,10 @@ function Invoke-HardwareDiagnostic {
         $iinVal = $r.Value
     }
 
-    $iinInfo = Format-ApproxWatts -WordVal $iinVal
-    Write-Log ("DIAG: ACLine={0}, EC[0x04]=0x{1:X2}, MfgID=0x{2:X4}, DevID=0x{3:X4}, IIN_HOST=0x{4:X4} ({5})" -f $acLine, $ec04, $mfgRes.Value, $devRes.Value, $iinVal, $iinInfo)
+    $iinInfo  = Format-ApproxWatts -WordVal $iinVal
+    $battText = if ($pwr.BatteryPercent -le 100) { "{0}%" -f $pwr.BatteryPercent } else { "N/A" }
+    $chgText  = if ($pwr.IsCharging) { "Charging" } else { "Idle/Full" }
+    Write-Log ("DIAG: ACLine={0}, Battery={1} ({2}), EC[0x04]=0x{3:X2}, MfgID=0x{4:X4}, DevID=0x{5:X4}, IIN_HOST=0x{6:X4} ({7})" -f $acLine, $battText, $chgText, $ec04, $mfgRes.Value, $devRes.Value, $iinVal, $iinInfo)
 
     if ($mfgRes.Value -ne $ExpectedMfgId) {
         throw ("DIAG FAILED: Unexpected Charger Manufacturer ID 0x{0:X4} (expected 0x{1:X4} TI)." -f $mfgRes.Value, $ExpectedMfgId)
@@ -731,6 +1025,9 @@ function Invoke-HardwareDiagnostic {
         if ((($iinVal -band 0x003F) -ne 0) -or $iinVal -lt $MinStockRead -or $iinVal -gt $MaxStockRead) {
             throw ("DIAG FAILED: IIN_HOST on barrel AC is 0x{0:X4} (outside expected 5 mOhm range 0x{1:X4}..0x{2:X4}). Aborting to protect hardware." -f $iinVal, $MinStockRead, $MaxStockRead)
         }
+        if ($pwr.IsCharging -and $DiagnosticOnly) {
+            Write-Log "SAFETY NOTE: Battery is actively charging. Avoid sustained heavy gaming/stress loads while charging to reduce total adapter/VRM heat." "WARN"
+        }
     } elseif ($RequireAcCheck) {
         Write-Log ("DIAG NOTE: Not currently on stock 135W barrel profile (ACLine={0}, EC[0x04]=0x{1:X2}). Hardware ID verified; loop will stay in Standby until barrel AC is plugged in." -f $acLine, $ec04) "WARN"
     }
@@ -739,6 +1036,7 @@ function Invoke-HardwareDiagnostic {
         Passed     = $true
         AcLine     = $acLine
         OnBarrelAc = $onBarrelAc
+        IsCharging = $pwr.IsCharging
         MfgId      = $mfgRes.Value
         DevId      = $devRes.Value
         Ec04       = $ec04
@@ -747,42 +1045,55 @@ function Invoke-HardwareDiagnostic {
 }
 
 try {
-    $cfg = Read-Config -Path $ConfigPath
-    $cfgLastWrite = if (Test-Path $ConfigPath) { (Get-Item $ConfigPath).LastWriteTimeUtc } else { [DateTime]::MinValue }
-
-    # Extra safety guard: verify laptop model variant via CIM/WMI before touching EC/SMBus
-    Assert-SmbusVariantCompatibility -AllowOverride:($Force.IsPresent -or $cfg.AllowUnsupportedModel) -IsReadOnlyDiag:$DiagnosticOnly.IsPresent
-
-    $bridge.OpenAndLoad($blobBytes)
+    # Retry PawnIO open at cold boot (driver service may still be initializing)
+    $bootAttempts = if ($DiagnosticOnly) { 3 } else { 10 }
+    Open-PawnIoWithRetry -MaxAttempts $bootAttempts -DelayMs 2000
 
     # Mandatory startup hardware diagnostic
     $diag = Invoke-HardwareDiagnostic -RequireAcCheck
 
     $targetDesc = Format-ApproxWatts -WordVal $cfg.TargetWord
     if ($DiagnosticOnly) {
-        Write-Log ("DIAG PASSED (v{0}): Target profile={1} (0x{2:X4} = {3}), Poll={4}ms." -f $ScriptVersion, $cfg.Profile, $cfg.TargetWord, $targetDesc, $cfg.PollIntervalMs)
-        Write-Log "SAFETY NOTICE: EC[0x04]=0x06 only reflects the EC's stock 135W barrel profile (not a wattage sensor). Verify a 180W or 230W barrel adapter is physically connected before running enforcement." "WARN"
+        Write-Log ("DIAG PASSED (v{0}): Model={1}, Target profile={2} (0x{3:X4} = {4}), Poll={5}ms." -f $ScriptVersion, $modelGuidance.Chassis, $cfg.Profile, $cfg.TargetWord, $targetDesc, $cfg.PollIntervalMs)
+        if ($cfg.TargetWord -gt $modelGuidance.Max180BrickWord) {
+            Write-Log "SAFETY NOTICE: Current target (>170W) REQUIRES a 230W barrel adapter (~180 W DC leaves minimal OCP margin on a 180W brick)." "WARN"
+        } else {
+            Write-Log "SAFETY NOTICE: EC[0x04]=0x06 only reflects the EC's stock 135W barrel profile (not a wattage sensor). Verify at least a 180W barrel adapter is physically connected." "WARN"
+        }
         exit 0
     }
 
-    if (Test-Path $StopFlagFile) { Remove-Item -Path $StopFlagFile -Force -ErrorAction SilentlyContinue }
+    # Only clear stale stop.flag left over before startup; abort if user already requested stop
+    if (Test-StopRequested) {
+        Write-Log "Stop signal already pending during startup. Exiting cleanly."
+        exit 0
+    }
     Set-Content -Path $PidFile -Value $PID -Encoding ASCII -Force
 
     Write-Log ("DAEMON STARTED (v{0}, PID={1}): Profile={2}, Target=0x{3:X4} ({4}), ActivePoll={5}ms, StandbyPoll={6}ms" -f $ScriptVersion, $PID, $cfg.Profile, $cfg.TargetWord, $targetDesc, $cfg.PollIntervalMs, $cfg.StandbyIntervalMs)
-    Write-Log "SAFETY NOTICE: EC[0x04]=0x06 only reflects the EC's stock 135W barrel profile (not a wattage sensor). Make sure a 180W or 230W barrel adapter is physically connected (do NOT use the stock 135W brick with 160W/170W/180W profiles; use a 230W adapter for 180W)." "WARN"
+    if ($cfg.TargetWord -gt $modelGuidance.Max180BrickWord) {
+        Write-Log "SAFETY NOTICE: 180W profile (0x1200) REQUIRES a 230W barrel adapter. Do NOT use a 135W or 180W brick with 0x1200." "WARN"
+    } else {
+        Write-Log "SAFETY NOTICE: EC[0x04]=0x06 only reflects the EC's stock 135W barrel profile (not a wattage sensor). Ensure a 180W or 230W barrel adapter is physically connected." "WARN"
+    }
+
+    # Monotonic Stopwatch for all periodic intervals (immune to NTP/clock jumps)
+    $monoSw               = [System.Diagnostics.Stopwatch]::StartNew()
+    $lastWallUtc          = [DateTime]::UtcNow
+    $lastMonoMs           = $monoSw.ElapsedMilliseconds
+    $lastConfigCheckMs    = $monoSw.ElapsedMilliseconds
+    $lastStatusLogMs      = $monoSw.ElapsedMilliseconds
+    $lastErrorLogMs       = -60000L
 
     $state                = if ($diag.OnBarrelAc) { "Active" } else { "Standby" }
-    $lastTickUtc          = [DateTime]::UtcNow
-    $lastConfigCheck      = [DateTime]::UtcNow
-    $lastStatusLogUtc     = [DateTime]::UtcNow
-    $lastErrorLogUtc      = [DateTime]::MinValue
     $activeTickCount      = 0
     $consecutiveErrors    = 0
     $reapplyCount         = 0
     $recoveredGlitchCount = 0
+    $lastStandbyEc04      = -2
     $lastKnownIin         = [uint16]$diag.Iin
     $knownStockIin        = if ($diag.OnBarrelAc -and $diag.Iin -lt $cfg.TargetWord) { [uint16]$diag.Iin } else { [uint16]0 }
-    $allowDowngradeFrom   = if ($diag.OnBarrelAc -and $diag.Iin -gt $cfg.TargetWord -and $diag.Iin -le $MaxSafeTarget) { [uint16]$diag.Iin } else { [uint16]0 }
+    $allowDowngradeUntil  = if ($diag.OnBarrelAc -and $diag.Iin -gt $cfg.TargetWord -and $diag.Iin -le $MaxSafeTarget) { [uint16]$diag.Iin } else { [uint16]0 }
     $logNextEnforce       = $true
 
     if ($state -eq "Standby") {
@@ -790,45 +1101,58 @@ try {
     }
 
     while ($true) {
-        if (Test-Path $StopFlagFile) {
+        if (Test-StopRequested) {
             Write-Log "Stop signal received. Shutting down daemon cleanly."
             break
         }
 
-        $nowUtc = [DateTime]::UtcNow
+        $nowWallUtc = [DateTime]::UtcNow
+        $nowMonoMs  = $monoSw.ElapsedMilliseconds
+        $wallJumpS  = ($nowWallUtc - $lastWallUtc).TotalSeconds
+        $monoJumpS  = ($nowMonoMs - $lastMonoMs) / 1000.0
+        $lastWallUtc = $nowWallUtc
+        $lastMonoMs  = $nowMonoMs
 
-        if (($nowUtc - $lastTickUtc).TotalSeconds -gt 10.0) {
-            Write-Log ("Power resume / clock jump detected ({0:N1}s). Re-initializing PawnIO and re-running diagnostics..." -f ($nowUtc - $lastTickUtc).TotalSeconds)
-            Start-Sleep -Milliseconds 2000
+        # True sleep/hibernate resume shows wall-clock jump > 10s while monotonic tick either jumped or diverged from wall clock
+        if ($wallJumpS -gt 10.0 -or $monoJumpS -gt 10.0) {
+            Write-Log ("Power resume / suspend gap detected (wall={0:N1}s, mono={1:N1}s). Re-initializing PawnIO and re-verifying hardware..." -f $wallJumpS, $monoJumpS)
+            for ($w = 0; $w -lt 20; $w++) {
+                if (Test-StopRequested) { break }
+                Start-Sleep -Milliseconds 100
+            }
+            if (Test-StopRequested) { break }
             try {
-                $bridge.OpenAndLoad($blobBytes)
+                Open-PawnIoWithRetry -MaxAttempts 5 -DelayMs 1000
                 $resumeDiag = Invoke-HardwareDiagnostic -RequireAcCheck
                 $state = if ($resumeDiag.OnBarrelAc) { "Active" } else { "Standby" }
+                $lastStandbyEc04 = -2
                 $lastKnownIin = [uint16]$resumeDiag.Iin
                 if ($resumeDiag.OnBarrelAc -and $resumeDiag.Iin -lt $cfg.TargetWord) {
                     $knownStockIin = [uint16]$resumeDiag.Iin
                 } elseif ($resumeDiag.OnBarrelAc -and $resumeDiag.Iin -gt $cfg.TargetWord -and $resumeDiag.Iin -le $MaxSafeTarget) {
-                    $allowDowngradeFrom = [uint16]$resumeDiag.Iin
+                    $allowDowngradeUntil = [Math]::Max([uint16]$allowDowngradeUntil, [uint16]$resumeDiag.Iin)
                 }
                 $consecutiveErrors = 0
                 $activeTickCount = 0
                 $logNextEnforce = $true
-                $lastStatusLogUtc = [DateTime]::UtcNow
+                $lastStatusLogMs = $monoSw.ElapsedMilliseconds
             } catch {
                 Write-Log ("Post-resume diagnostic failed: " + $_.Exception.Message) "ERROR"
                 $state = "Standby"
+                $lastStandbyEc04 = -2
                 Start-Sleep -Milliseconds 1500
             }
+            $lastWallUtc = [DateTime]::UtcNow
+            $lastMonoMs  = $monoSw.ElapsedMilliseconds
         }
-        $lastTickUtc = [DateTime]::UtcNow
 
-        if (($nowUtc - $lastConfigCheck).TotalSeconds -ge 2.0) {
-            $lastConfigCheck = $nowUtc
+        if (($nowMonoMs - $lastConfigCheckMs) -ge 2000) {
+            $lastConfigCheckMs = $nowMonoMs
             if (Test-Path $ConfigPath) {
                 $wt = (Get-Item $ConfigPath).LastWriteTimeUtc
                 if ($wt -ne $cfgLastWrite) {
                     try {
-                        $newCfg = Read-Config -Path $ConfigPath
+                        $newCfg = Read-Config -Path $ConfigPath -ModelGuidance $modelGuidance -ForceOverride:$Force.IsPresent
                         $oldTarget = [uint16]$cfg.TargetWord
                         $targetChanged = ($newCfg.TargetWord -ne $oldTarget)
                         $cfg = $newCfg
@@ -836,11 +1160,11 @@ try {
                         if ($targetChanged) {
                             $logNextEnforce = $true
                             if ($cfg.TargetWord -lt $oldTarget) {
-                                $allowDowngradeFrom = $oldTarget
+                                $allowDowngradeUntil = [Math]::Max([uint16]$allowDowngradeUntil, [uint16]$oldTarget)
                             }
                         }
                         $newTargetDesc = Format-ApproxWatts -WordVal $cfg.TargetWord
-                        Write-Log ("CONFIG RELOADED: Profile={0}, Target=0x{1:X4} ({2}), ActivePoll={3}ms" -f $cfg.Profile, $cfg.TargetWord, $newTargetDesc, $cfg.PollIntervalMs)
+                        Write-Log ("CONFIG RELOADED: Profile={0}, Target=0x{1:X4} ({2}), ActivePoll={3}ms, StandbyPoll={4}ms" -f $cfg.Profile, $cfg.TargetWord, $newTargetDesc, $cfg.PollIntervalMs, $cfg.StandbyIntervalMs)
                     } catch {
                         Write-Log ("Config reload rejected (keeping previous config): " + $_.Exception.Message) "WARN"
                     }
@@ -848,47 +1172,110 @@ try {
             }
         }
 
-        $acLine = [SmbusIinEcBridgeV3]::GetAcLineStatus()
+        $acLine = [SmbusIinEcBridgeV4]::GetAcLineStatus()
 
         if ($acLine -ne 1) {
             if ($state -ne "Standby") {
-                Write-Log ("AC unplugged (ACLine={0}). Entering STANDBY (writes paused)." -f $acLine)
+                Write-Log ("AC unplugged (ACLine={0}). Entering STANDBY (writes paused, zero SMBus traffic)." -f $acLine)
                 $state = "Standby"
                 $consecutiveErrors = 0
             }
+            $lastStandbyEc04 = -2
             Start-Sleep -Milliseconds $cfg.StandbyIntervalMs
             continue
         }
 
         if ($state -eq "Standby") {
-            Start-Sleep -Milliseconds 1500
-            if (Test-Path $StopFlagFile) { break }
-            if ([SmbusIinEcBridgeV3]::GetAcLineStatus() -ne 1) { continue }
+            # Ensure PawnIO handle is open before reading EC[0x04]
+            if (-not $bridge.IsOpen) {
+                try {
+                    Open-PawnIoWithRetry -MaxAttempts 3 -DelayMs 1000
+                } catch {
+                    $consecutiveErrors++
+                    if (($monoSw.ElapsedMilliseconds - $lastErrorLogMs) -ge 10000) {
+                        Write-Log ("Standby PawnIO reopen failed (#{0}): {1}" -f $consecutiveErrors, $_.Exception.Message) "WARN"
+                        $lastErrorLogMs = $monoSw.ElapsedMilliseconds
+                    }
+                    Start-Sleep -Milliseconds $cfg.StandbyIntervalMs
+                    continue
+                }
+            }
+
+            # Lightweight EC[0x04] check ONLY (zero SMBus traffic while on USB-C PD or non-barrel AC!)
+            $standbyEc04 = -1
+            try {
+                $standbyEc04 = Invoke-WithEcLock -TimeoutMs 500 -Action { return [int]$bridge.ReadEcRam(0x04) }
+            } catch {
+                $consecutiveErrors++
+                if (($monoSw.ElapsedMilliseconds - $lastErrorLogMs) -ge 10000) {
+                    Write-Log ("Standby EC[0x04] read error (#{0}): {1}" -f $consecutiveErrors, $_.Exception.Message) "WARN"
+                    $lastErrorLogMs = $monoSw.ElapsedMilliseconds
+                }
+                if ($consecutiveErrors -ge 5) {
+                    try { $bridge.OpenAndLoad($blobBytes) } catch { }
+                    $consecutiveErrors = 0
+                }
+                Start-Sleep -Milliseconds $cfg.StandbyIntervalMs
+                continue
+            }
+
+            if ($standbyEc04 -lt 0) {
+                $consecutiveErrors++
+                if (($monoSw.ElapsedMilliseconds - $lastErrorLogMs) -ge 10000) {
+                    Write-Log ("Standby EC[0x04] read timed out (#{0})." -f $consecutiveErrors) "WARN"
+                    $lastErrorLogMs = $monoSw.ElapsedMilliseconds
+                }
+                if ($consecutiveErrors -ge 5) {
+                    try { $bridge.OpenAndLoad($blobBytes) } catch { }
+                    $consecutiveErrors = 0
+                }
+                Start-Sleep -Milliseconds $cfg.StandbyIntervalMs
+                continue
+            }
+
+            if ($standbyEc04 -ne $ExpectedEc04) {
+                if ($standbyEc04 -ne $lastStandbyEc04) {
+                    Write-Log ("AC online with non-barrel / USB-C PD profile (EC[0x04]=0x{0:X2}, expected 0x06). Remaining in STANDBY (zero SMBus traffic)." -f $standbyEc04)
+                    $lastStandbyEc04 = $standbyEc04
+                }
+                $consecutiveErrors = 0
+                Start-Sleep -Milliseconds $cfg.StandbyIntervalMs
+                continue
+            }
+
+            # Barrel AC detected (ACLine=1, EC[0x04]=0x06): wait briefly for EC/charger negotiation then run full verification
+            for ($w = 0; $w -lt 12; $w++) {
+                if (Test-StopRequested) { break }
+                Start-Sleep -Milliseconds 100
+            }
+            if (Test-StopRequested) { break }
+            if ([SmbusIinEcBridgeV4]::GetAcLineStatus() -ne 1) { continue }
 
             try {
                 $plugDiag = Invoke-HardwareDiagnostic
                 if ($plugDiag.OnBarrelAc) {
                     Write-Log ("Barrel AC active (ACLine=1, EC[0x04]=0x06 [stock 135W profile], IIN_HOST=0x{0:X4}). Resuming ACTIVE enforcement -> 0x{1:X4}." -f $plugDiag.Iin, $cfg.TargetWord)
                     $state = "Active"
+                    $lastStandbyEc04 = -2
                     $lastKnownIin = [uint16]$plugDiag.Iin
                     if ($plugDiag.Iin -lt $cfg.TargetWord) {
                         $knownStockIin = [uint16]$plugDiag.Iin
                     } elseif ($plugDiag.Iin -gt $cfg.TargetWord -and $plugDiag.Iin -le $MaxSafeTarget) {
-                        $allowDowngradeFrom = [uint16]$plugDiag.Iin
+                        $allowDowngradeUntil = [Math]::Max([uint16]$allowDowngradeUntil, [uint16]$plugDiag.Iin)
                     }
                     $consecutiveErrors = 0
                     $activeTickCount = 0
                     $logNextEnforce = $true
-                    $lastStatusLogUtc = [DateTime]::UtcNow
+                    $lastStatusLogMs = $monoSw.ElapsedMilliseconds
                 } else {
                     Start-Sleep -Milliseconds $cfg.StandbyIntervalMs
                     continue
                 }
             } catch {
                 $consecutiveErrors++
-                if (($nowUtc - $lastErrorLogUtc).TotalSeconds -ge 10.0) {
+                if (($monoSw.ElapsedMilliseconds - $lastErrorLogMs) -ge 10000) {
                     Write-Log ("Plug-in verification error (#{0}): {1}" -f $consecutiveErrors, $_.Exception.Message) "WARN"
-                    $lastErrorLogUtc = $nowUtc
+                    $lastErrorLogMs = $monoSw.ElapsedMilliseconds
                 }
                 if ($consecutiveErrors -ge 5) {
                     try { $bridge.OpenAndLoad($blobBytes) } catch { }
@@ -900,6 +1287,11 @@ try {
         }
 
         try {
+            if (-not $bridge.IsOpen) {
+                Open-PawnIoWithRetry -MaxAttempts 3 -DelayMs 500
+            }
+
+            # Phase 1: Read & classify IIN_HOST (retry reads cleanly without amplifying write attempts)
             $checkEc04Now = (($activeTickCount % 20) -eq 0)
             $tickResult   = $null
             $lastTickErr  = $null
@@ -930,23 +1322,16 @@ try {
                     } elseif ($sample.Status -eq "InsaneRead") {
                         $tickResult = @{ Action = "InsaneRead"; Cur = $sample.Cur; Ec04 = $sample.Ec04 }
                     } elseif ($sample.Cur -eq $cfg.TargetWord) {
-                        $allowDowngradeFrom = [uint16]0
+                        $allowDowngradeUntil = [uint16]0
                         $tickResult = @{ Action = "Held"; Cur = $sample.Cur }
                     } elseif ($sample.Cur -gt $cfg.TargetWord) {
-                        if ($allowDowngradeFrom -ne 0 -and $sample.Cur -eq $allowDowngradeFrom) {
-                            $wRes = Invoke-WriteAndVerifyIin -TargetWord $cfg.TargetWord
-                            if (-not $wRes.Verified) {
-                                throw ("Downgrade write verification failed for 0x{0:X4}." -f $cfg.TargetWord)
-                            }
-                            $allowDowngradeFrom = [uint16]0
-                            $tickResult = @{ Action = "Reapplied"; Prev = $sample.Cur; Cur = $cfg.TargetWord; VerifyTries = $wRes.Attempts }
+                        if ($allowDowngradeUntil -ne 0 -and $sample.Cur -le $allowDowngradeUntil) {
+                            $tickResult = @{ Action = "NeedsDowngrade"; Prev = $sample.Cur }
                         } else {
                             $tickResult = @{ Action = "GlitchRead"; Cur = $sample.Cur; Ec04 = $sample.Ec04 }
                         }
                     } else {
-                        $confirmedDrop = $false
-                        $dropVal       = [uint16]$sample.Cur
-
+                        $dropVal = [uint16]$sample.Cur
                         if ($knownStockIin -gt 0 -and $sample.Cur -ne $knownStockIin) {
                             Start-Sleep -Milliseconds 15
                             $confirm = Invoke-WithEcLock -TimeoutMs 250 -Action {
@@ -956,25 +1341,17 @@ try {
                                 $recoveredGlitchCount++
                                 $tickResult = @{ Action = "Held"; Cur = $confirm }
                             } elseif ((([int]$confirm -band 0x003F) -eq 0) -and $confirm -ge $MinStockRead -and $confirm -lt $cfg.TargetWord) {
-                                $dropVal       = [uint16]$confirm
-                                $confirmedDrop = $true
+                                # Update learned stock value when confirmed across two reads (prevents permanent extra reads after profile switches)
+                                $knownStockIin = [uint16]$confirm
+                                $tickResult = @{ Action = "NeedsWrite"; Prev = [uint16]$confirm }
                             } else {
                                 $tickResult = @{ Action = "GlitchRead"; Cur = $confirm; Ec04 = $sample.Ec04 }
                             }
                         } else {
-                            $confirmedDrop = $true
-                        }
-
-                        if ($confirmedDrop) {
                             if ($knownStockIin -eq 0) {
-                                $knownStockIin = [uint16]$dropVal
+                                $knownStockIin = $dropVal
                             }
-                            $wRes = Invoke-WriteAndVerifyIin -TargetWord $cfg.TargetWord
-                            if (-not $wRes.Verified) {
-                                throw ("Write verification failed for 0x{0:X4} (prev=0x{1:X4})." -f $cfg.TargetWord, $dropVal)
-                            }
-                            $allowDowngradeFrom = [uint16]0
-                            $tickResult = @{ Action = "Reapplied"; Prev = $dropVal; Cur = $cfg.TargetWord; VerifyTries = $wRes.Attempts }
+                            $tickResult = @{ Action = "NeedsWrite"; Prev = $dropVal }
                         }
                     }
                 } catch {
@@ -991,7 +1368,7 @@ try {
 
                 if ($attempt -lt $MaxReadRetries) {
                     Start-Sleep -Milliseconds $ReadRetryDelayMs
-                    if ([SmbusIinEcBridgeV3]::GetAcLineStatus() -ne 1) {
+                    if ([SmbusIinEcBridgeV4]::GetAcLineStatus() -ne 1) {
                         $tickResult  = @{ Action = "AcUnplugged" }
                         $lastTickErr = $null
                         break
@@ -1003,24 +1380,40 @@ try {
                 throw $lastTickErr.Exception
             }
 
+            # Phase 2: Execute write + verification once (outside read-retry loop)
+            if ($tickResult.Action -eq "NeedsWrite" -or $tickResult.Action -eq "NeedsDowngrade") {
+                $wRes = Invoke-WriteAndVerifyIin -TargetWord $cfg.TargetWord
+                if ($wRes.AcUnplugged) {
+                    $tickResult = @{ Action = "AcUnplugged" }
+                } elseif (-not $wRes.Verified) {
+                    throw ("Write verification failed for 0x{0:X4} (prev=0x{1:X4}, readback=0x{2:X4})." -f $cfg.TargetWord, $tickResult.Prev, $wRes.Readback)
+                } else {
+                    $allowDowngradeUntil = [uint16]0
+                    $tickResult = @{ Action = "Reapplied"; Prev = $tickResult.Prev; Cur = $cfg.TargetWord; VerifyTries = $wRes.Attempts }
+                }
+            }
+
             $consecutiveErrors = 0
             $activeTickCount++
 
             if ($tickResult.Action -eq "AcUnplugged") {
-                Write-Log "AC unplugged during retry check. Entering STANDBY (writes paused)."
+                Write-Log "AC unplugged during check. Entering STANDBY (writes paused, zero SMBus traffic)."
                 $state = "Standby"
+                $lastStandbyEc04 = -2
                 Start-Sleep -Milliseconds $cfg.StandbyIntervalMs
                 continue
             } elseif ($tickResult.Action -eq "NonBarrel") {
                 Write-Log ("EC[0x04] changed to 0x{0:X2} (expected 0x06 stock 135W barrel profile). Entering STANDBY." -f $tickResult.Ec04) "WARN"
                 $state = "Standby"
+                $lastStandbyEc04 = $tickResult.Ec04
                 Start-Sleep -Milliseconds $cfg.StandbyIntervalMs
                 continue
             } elseif ($tickResult.Action -eq "InsaneRead" -or $tickResult.Action -eq "GlitchRead") {
-                $curAc = [SmbusIinEcBridgeV3]::GetAcLineStatus()
+                $curAc = [SmbusIinEcBridgeV4]::GetAcLineStatus()
                 $ec04Text = if ($tickResult.Ec04 -ge 0) { ("0x{0:X2}" -f $tickResult.Ec04) } else { "N/A" }
                 Write-Log ("Unexpected IIN_HOST 0x{0:X4} ({1}) persisted across {2} reads (ACLine={3}, EC[0x04]={4}; possible SMBus contention or adapter transition). Switching to STANDBY for re-verification." -f $tickResult.Cur, $tickResult.Action, $MaxReadRetries, $curAc, $ec04Text) "WARN"
                 $state = "Standby"
+                $lastStandbyEc04 = -2
                 Start-Sleep -Milliseconds 1000
                 continue
             } elseif ($tickResult.Action -eq "Reapplied") {
@@ -1035,9 +1428,8 @@ try {
                 $lastKnownIin = [uint16]$tickResult.Cur
             }
 
-            $statusNowUtc = [DateTime]::UtcNow
-            if (($statusNowUtc - $lastStatusLogUtc).TotalSeconds -ge $StatusIntervalSec) {
-                $lastStatusLogUtc = $statusNowUtc
+            if (($monoSw.ElapsedMilliseconds - $lastStatusLogMs) -ge ($StatusIntervalSec * 1000)) {
+                $lastStatusLogMs = $monoSw.ElapsedMilliseconds
                 $liveDesc = Format-ApproxWatts -WordVal $lastKnownIin
                 Write-Log ("STATUS: State=Active, Profile={0}, IIN_HOST=0x{1:X4} ({2}), Target=0x{3:X4}, Poll={4}ms, Reapplies={5}, RecoveredGlitches={6}" -f $cfg.Profile, $lastKnownIin, $liveDesc, $cfg.TargetWord, $cfg.PollIntervalMs, $reapplyCount, $recoveredGlitchCount)
             }
@@ -1045,9 +1437,9 @@ try {
             Start-Sleep -Milliseconds $cfg.PollIntervalMs
         } catch {
             $consecutiveErrors++
-            if (($nowUtc - $lastErrorLogUtc).TotalSeconds -ge 10.0) {
+            if (($monoSw.ElapsedMilliseconds - $lastErrorLogMs) -ge 10000) {
                 Write-Log ("Transient SMBus/EC error (#{0}): {1}" -f $consecutiveErrors, $_.Exception.Message) "WARN"
-                $lastErrorLogUtc = $nowUtc
+                $lastErrorLogMs = $monoSw.ElapsedMilliseconds
             }
             if ($consecutiveErrors -eq 5 -or $consecutiveErrors -eq 12) {
                 Write-Log "Re-opening PawnIO handle after repeated SMBus errors..." "WARN"
@@ -1056,6 +1448,7 @@ try {
             if ($consecutiveErrors -ge 20) {
                 Write-Log "20 consecutive SMBus/EC errors reached; switching to STANDBY and re-verifying hardware." "ERROR"
                 $state = "Standby"
+                $lastStandbyEc04 = -2
                 $consecutiveErrors = 0
                 Start-Sleep -Milliseconds 2000
                 continue

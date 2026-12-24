@@ -1,35 +1,87 @@
-# projecthookfix_pawnio.ps1 - Compal EC RAM 0x04 <- 0x0A (230W) via PawnIO + signed LpcACPIEC module
-# Version: 0.3.0
+# projecthookfix_pawnio.ps1 - Compal EC RAM 0x04 <- 0x08 (180W) or 0x0A (230W) via PawnIO + signed LpcACPIEC module
+# Version: 0.3.1-fork (based on upstream v0.3.0)
 # Compatible with Windows PowerShell 5.1 AND PowerShell 7+.
 # Run in an elevated shell:
 #   powershell.exe -ExecutionPolicy Bypass -File .\projecthookfix_pawnio.ps1
 #   pwsh           -ExecutionPolicy Bypass -File .\projecthookfix_pawnio.ps1
 # Optional flags:
 #   -ReadOnly          Only read and display EC RAM 0x04 without modifying it
-#   -TargetValue 0x08  Write a custom adapter code (default: 0x0A = 230W)
-#   -DelaySeconds 0    Override startup delay (default: 0s interactive, 20s as SYSTEM)
-#   -Force             Override laptop variant check and/or unexpected initial EC value
+#   -TargetValue 0x08  Write 180W adapter code (recommended for 180W bricks)
+#   -TargetValue 0x0A  Write 230W adapter code (original BIOS 1.04 default; requires 230W brick)
+#   -DelaySeconds 0    Override startup delay (default: 0s interactive, 15s as SYSTEM)
+#   -CheckUpstream     Read-only check if upstream Faxcon/acer-nitro-power-limit-unlock published a newer release
+#   -Force             Override laptop variant check, allowlist, and/or unexpected initial EC value
 #
 # Requires: Official signed PawnIO installed (https://pawnio.eu).
 # Uses official signed LpcACPIEC.bin (ports 0x62/0x66) from namazso/PawnIO.Modules.
 
 param(
     [int]$DelaySeconds = -1,
-    [byte]$TargetValue = 0x0A,
+    [byte]$TargetValue = 0x08,
     [switch]$ReadOnly,
+    [switch]$CheckUpstream,
     [switch]$Force
 )
 
 $ErrorActionPreference = "Stop"
-$ScriptVersion = "0.3.0"
+$ScriptVersion         = "0.3.1-fork"
+$UpstreamBaseVersion   = "0.3.0"
+$UpstreamRepo          = "Faxcon/acer-nitro-power-limit-unlock"
 
-$dir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
-$blob = Join-Path $dir "LpcACPIEC.bin"
+$dir     = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+$blob    = Join-Path $dir "LpcACPIEC.bin"
 $logFile = Join-Path $dir "projecthookfix.log"
 
 function Write-Log([string]$m) {
     $line = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss") + "  " + $m
-    Add-Content -Path $logFile -Value $line -ErrorAction SilentlyContinue
+    try {
+        if ((Test-Path $logFile) -and ((Get-Item $logFile).Length -gt 524288)) {
+            $oldLog = Join-Path $dir "projecthookfix.old.log"
+            Move-Item -Path $logFile -Destination $oldLog -Force -ErrorAction SilentlyContinue
+        }
+        Add-Content -Path $logFile -Value $line -ErrorAction SilentlyContinue
+    } catch { }
+}
+
+function Invoke-UpstreamReleaseCheck {
+    Write-Output ("=== Upstream Release Check (Read-Only | Fork v{0} based on upstream v{1}) ===" -f $ScriptVersion, $UpstreamBaseVersion)
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $tag = $null; $htmlUrl = $null
+    try {
+        $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$UpstreamRepo/releases/latest" `
+            -Headers @{ "User-Agent" = "ProjectHookFix-Fork/$ScriptVersion"; "Accept" = "application/vnd.github+json" } `
+            -UseBasicParsing -TimeoutSec 10
+        if ($rel -and $rel.tag_name) {
+            $tag = [string]$rel.tag_name
+            $htmlUrl = if ($rel.html_url) { [string]$rel.html_url } else { "https://github.com/$UpstreamRepo/releases/tag/$tag" }
+        }
+    } catch {
+        try {
+            $req = [System.Net.HttpWebRequest]::Create("https://github.com/$UpstreamRepo/releases/latest")
+            $req.Method = "HEAD"; $req.AllowAutoRedirect = $true; $req.Timeout = 10000
+            $req.UserAgent = "ProjectHookFix-Fork/$ScriptVersion"
+            $resp = $req.GetResponse()
+            try { $finalUri = $resp.ResponseUri.AbsoluteUri } finally { $resp.Close() }
+            if ($finalUri -match '/releases/tag/([^/?#]+)') { $tag = $Matches[1]; $htmlUrl = $finalUri }
+        } catch { }
+    }
+    if (-not $tag) { Write-Output "Unable to reach GitHub ($UpstreamRepo) - offline or rate-limited."; return }
+    $cleanTag = ($tag.Trim() -replace '^[vV]', '')
+    $upVer = $null
+    if ($cleanTag -match '^(\d+\.\d+\.\d+)') { $upVer = [version]$Matches[1] }
+    elseif ($cleanTag -match '^(\d+\.\d+)') { $upVer = [version]($Matches[1] + ".0") }
+    if ($upVer -and ($upVer -gt [version]$UpstreamBaseVersion)) {
+        Write-Output ("[UPSTREAM RELEASE AVAILABLE] Upstream {0} published {1} (fork base: v{2})." -f $UpstreamRepo, $tag, $UpstreamBaseVersion)
+        Write-Output ("Release page : {0}" -f $htmlUrl)
+        Write-Output "NOTE: Auto-update is disabled in this fork so local modifications are never overwritten."
+    } else {
+        Write-Output ("Upstream {0} latest release is {1} (matches fork base v{2})." -f $UpstreamRepo, $tag, $UpstreamBaseVersion)
+    }
+}
+
+if ($CheckUpstream) {
+    Invoke-UpstreamReleaseCheck
+    exit 0
 }
 
 function Get-AcerNitroVariantInfo {
@@ -38,22 +90,46 @@ function Get-AcerNitroVariantInfo {
     $prodName  = ""
     $boardProd = ""
     $biosVer   = ""
+
+    # Fast, boot-safe Registry SMBIOS lookup (works even if WMI/Winmgmt is still starting or unavailable)
     try {
-        $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue
-        if ($cs) { $csModel = [string]$cs.Model; $csSku = [string]$cs.SystemSKUNumber }
+        $regBios = Get-ItemProperty -Path "HKLM:\HARDWARE\DESCRIPTION\System\BIOS" -ErrorAction SilentlyContinue
+        if ($regBios) {
+            if ($regBios.SystemProductName) { $csModel   = [string]$regBios.SystemProductName; $prodName = $csModel }
+            if ($regBios.SystemSKU)         { $csSku     = [string]$regBios.SystemSKU }
+            if ($regBios.BaseBoardProduct)  { $boardProd = [string]$regBios.BaseBoardProduct }
+            if ($regBios.BIOSVersion)       { $biosVer   = [string]$regBios.BIOSVersion }
+        }
     } catch { }
-    try {
-        $csp = Get-CimInstance -ClassName Win32_ComputerSystemProduct -ErrorAction SilentlyContinue
-        if ($csp) { $prodName = [string]$csp.Name }
-    } catch { }
-    try {
-        $bb = Get-CimInstance -ClassName Win32_BaseBoard -ErrorAction SilentlyContinue
-        if ($bb) { $boardProd = [string]$bb.Product }
-    } catch { }
-    try {
-        $bios = Get-CimInstance -ClassName Win32_BIOS -ErrorAction SilentlyContinue
-        if ($bios) { $biosVer = [string]$bios.SMBIOSBIOSVersion }
-    } catch { }
+
+    # Fallback to CIM/WMI only for any missing fields
+    if (-not $csModel -or -not $csSku) {
+        try {
+            $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue
+            if ($cs) {
+                if (-not $csModel) { $csModel = [string]$cs.Model }
+                if (-not $csSku)   { $csSku   = [string]$cs.SystemSKUNumber }
+            }
+        } catch { }
+    }
+    if (-not $prodName) {
+        try {
+            $csp = Get-CimInstance -ClassName Win32_ComputerSystemProduct -ErrorAction SilentlyContinue
+            if ($csp) { $prodName = [string]$csp.Name }
+        } catch { }
+    }
+    if (-not $boardProd) {
+        try {
+            $bb = Get-CimInstance -ClassName Win32_BaseBoard -ErrorAction SilentlyContinue
+            if ($bb) { $boardProd = [string]$bb.Product }
+        } catch { }
+    }
+    if (-not $biosVer) {
+        try {
+            $bios = Get-CimInstance -ClassName Win32_BIOS -ErrorAction SilentlyContinue
+            if ($bios) { $biosVer = [string]$bios.SMBIOSBIOSVersion }
+        } catch { }
+    }
 
     $combined = "$csModel $prodName $csSku $boardProd"
     $variant = ""
@@ -73,7 +149,7 @@ function Assert-ProjectHookVariantCompatibility {
     param([switch]$AllowOverride, [switch]$IsReadOnly)
     $info = Get-AcerNitroVariantInfo
     $summary = "Model='$($info.Model)', BaseBoard='$($info.BaseBoard)', BIOS='$($info.BiosVer)', DetectedVariant='$(if ($info.Variant) { $info.Variant } else { 'UNKNOWN' })'"
-    Write-Output ("System: " + $summary)
+    Write-Host ("System: " + $summary)
     Write-Log ("System: " + $summary)
 
     $supported  = @("ANV16-41")
@@ -81,10 +157,10 @@ function Assert-ProjectHookVariantCompatibility {
     $useActp    = @("ANV15-41", "ANV15-42", "ANV15-A31", "ANV16S-41", "ANV16S-61", "ANV15-51", "ANV15-52", "ANV16-72", "ANV17-I31")
     $factory180 = @("ANV16-A31")
 
-    if ($info.Variant -in $supported) { return }
+    if ($info.Variant -in $supported) { return $info }
     if ($IsReadOnly) {
-        Write-Output "NOTE: Running in -ReadOnly mode on unlisted/other variant ($($info.Variant))."
-        return
+        Write-Host "NOTE: Running in -ReadOnly mode on unlisted/other variant ($($info.Variant))."
+        return $info
     }
 
     $reason = ""
@@ -101,27 +177,67 @@ function Assert-ProjectHookVariantCompatibility {
     if ($AllowOverride) {
         Write-Warning ("Variant check overridden with -Force: " + $reason)
         Write-Log ("WARN (Force override): " + $reason)
+        return $info
     } else {
         throw ("VARIANT SAFETY ABORT: " + $reason + " Pass -Force only if you are certain your EC supports EC[0x04] scaling.")
     }
 }
 
+function New-SharedMutex {
+    param([string]$Name)
+    $sec = New-Object System.Security.AccessControl.MutexSecurity
+    $everyone = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::WorldSid, $null)
+    $rule = New-Object System.Security.AccessControl.MutexAccessRule($everyone, [System.Security.AccessControl.MutexRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)
+    $sec.AddAccessRule($rule)
+    $createdNew = $false
+    try {
+        return New-Object System.Threading.Mutex($false, $Name, [ref]$createdNew, $sec)
+    } catch {
+        return New-Object System.Threading.Mutex($false, $Name)
+    }
+}
+
+function Test-IsAdministrator {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $pr = New-Object Security.Principal.WindowsPrincipal($id)
+    return $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# Detect NT AUTHORITY\SYSTEM accurately via SID S-1-5-18 ($env:USERNAME is COMPUTERNAME$ under SYSTEM!)
+$isSystemAccount = ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -eq "S-1-5-18")
 if ($DelaySeconds -lt 0) {
     if ($env:PROJECTHOOKFIX_DELAY) { $DelaySeconds = [int]$env:PROJECTHOOKFIX_DELAY }
     elseif ($env:ECFIX_DELAY) { $DelaySeconds = [int]$env:ECFIX_DELAY }
-    elseif ($env:USERNAME -eq "SYSTEM") { $DelaySeconds = 20 }
+    elseif ($isSystemAccount) { $DelaySeconds = 15 }
     else { $DelaySeconds = 0 }
 }
 
 Write-Output ("ProjectHookFix v" + $ScriptVersion)
-Write-Log ("START v" + $ScriptVersion + ": user=" + $env:USERNAME + ", ps=" + $PSVersionTable.PSVersion + ", delay=" + $DelaySeconds + "s, target=0x" + ("{0:X2}" -f $TargetValue) + ", readOnly=" + $ReadOnly)
+Write-Log ("START v" + $ScriptVersion + ": user=" + $env:USERNAME + ", isSystem=" + $isSystemAccount + ", ps=" + $PSVersionTable.PSVersion + ", delay=" + $DelaySeconds + "s, target=0x" + ("{0:X2}" -f $TargetValue) + ", readOnly=" + $ReadOnly)
 
 $handle = [IntPtr]::Zero
 $mutex  = $null
 $owned  = $false
 
 try {
-    Assert-ProjectHookVariantCompatibility -AllowOverride:$Force -IsReadOnly:$ReadOnly
+    if (-not (Test-IsAdministrator)) {
+        throw "Administrator / SYSTEM privileges are required to access PawnIO EC ports. Run PowerShell as Administrator."
+    }
+
+    # Strict allowlist: 0x08 (180W) or 0x0A (230W, original ANV16-41 BIOS 1.04) unless -Force
+    if ((-not $ReadOnly) -and ($TargetValue -notin @(0x08, 0x0A)) -and (-not $Force)) {
+        throw ("Safety abort: TargetValue 0x{0:X2} is not in the safe ANV16-41 EC[0x04] allowlist (0x08 = 180W for 180W bricks, 0x0A = 230W for 230W bricks). Pass -Force only if intentional." -f $TargetValue)
+    }
+
+    $null = Assert-ProjectHookVariantCompatibility -AllowOverride:$Force -IsReadOnly:$ReadOnly
+
+    if (-not $ReadOnly) {
+        if ($TargetValue -eq 0x0A) {
+            Write-Output "SAFETY NOTICE (ANV16-41 0x0A / 230W): Matches original BIOS 1.04 value; requires a 230W barrel adapter. If using a 180W brick, use -TargetValue 0x08 instead."
+        } else {
+            Write-Output "SAFETY NOTICE (ANV16-41 0x08 / 180W): Requires at least a 180W barrel adapter (do NOT use the stock 135W brick)."
+        }
+    }
 
     if ($DelaySeconds -gt 0) { Start-Sleep -Seconds $DelaySeconds }
 
@@ -189,17 +305,20 @@ try {
             if ($isDirectBin) {
                 Invoke-WebRequest -Uri $downloadUrl -OutFile $blob -UseBasicParsing
             } else {
-                $tmpZip = Join-Path $env:TEMP "pawnio_modules_latest.zip"
-                Invoke-WebRequest -Uri $downloadUrl -OutFile $tmpZip -UseBasicParsing
-                $zip = [System.IO.Compression.ZipFile]::OpenRead($tmpZip)
+                $tmpZip = Join-Path $env:TEMP ("pawnio_modules_" + [Guid]::NewGuid().ToString("N") + ".zip")
                 try {
-                    $entry = $zip.Entries | Where-Object { $_.Name -eq "LpcACPIEC.bin" } | Select-Object -First 1
-                    if (-not $entry) { throw "LpcACPIEC.bin not found in release zip ($downloadUrl)" }
-                    [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $blob, $true)
+                    Invoke-WebRequest -Uri $downloadUrl -OutFile $tmpZip -UseBasicParsing
+                    $zip = [System.IO.Compression.ZipFile]::OpenRead($tmpZip)
+                    try {
+                        $entry = $zip.Entries | Where-Object { $_.Name -eq "LpcACPIEC.bin" } | Select-Object -First 1
+                        if (-not $entry) { throw "LpcACPIEC.bin not found in release zip ($downloadUrl)" }
+                        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $blob, $true)
+                    } finally {
+                        $zip.Dispose()
+                    }
                 } finally {
-                    $zip.Dispose()
+                    Remove-Item $tmpZip -Force -ErrorAction SilentlyContinue
                 }
-                Remove-Item $tmpZip -Force -ErrorAction SilentlyContinue
             }
         } catch {
             throw ("Could not download official module (" + $_.Exception.Message + "). You can manually place LpcACPIEC.bin into: " + $dir)
@@ -214,7 +333,7 @@ try {
         throw "LpcACPIEC.bin appears to be a .zip file (PK header), not the extracted .bin file."
     }
 
-    # --- Locate PawnIOLib.dll -------------------------------------------------
+    # --- Locate PawnIOLib.dll (prefer official system installation before local folder) ---
     $libPath = $null
     $reg = Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO" `
             -Name InstallLocation -ErrorAction SilentlyContinue
@@ -224,10 +343,10 @@ try {
     if (-not $libPath) {
         $pf86 = ${env:ProgramFiles(x86)}
         foreach ($c in @(
-            (Join-Path $dir "PawnIOLib.dll"),
             (Join-Path $env:ProgramFiles "PawnIO\PawnIOLib.dll"),
             (Join-Path $pf86 "PawnIO\PawnIOLib.dll"),
-            "C:\Program Files\PawnIO\PawnIOLib.dll"
+            "C:\Program Files\PawnIO\PawnIOLib.dll",
+            (Join-Path $dir "PawnIOLib.dll")
         )) {
             if ($c -and (Test-Path $c)) { $libPath = $c; break }
         }
@@ -245,13 +364,13 @@ try {
     Write-Output ("Using PawnIOLib: " + $libPath)
     Write-Log ("Using PawnIOLib: " + $libPath)
 
-    if (-not ("ProjectHookEcFast" -as [type])) {
+    if (-not ("ProjectHookEcBridgeV2" -as [type])) {
         $cs = @"
 using System;
 using System.Runtime.InteropServices;
 using System.Threading;
 
-public sealed class ProjectHookEcFast {
+public sealed class ProjectHookEcBridgeV2 {
     [DllImport(@"$libPath", EntryPoint="pawnio_open_win32", CallingConvention=CallingConvention.StdCall)]
     public static extern int Open(out IntPtr handle);
     [DllImport(@"$libPath", EntryPoint="pawnio_load_win32", CallingConvention=CallingConvention.StdCall)]
@@ -272,7 +391,7 @@ public sealed class ProjectHookEcFast {
     public byte LastStatus { get; private set; }
     public byte InitStatus { get; private set; }
 
-    public ProjectHookEcFast(IntPtr handle) { _h = handle; }
+    public ProjectHookEcBridgeV2(IntPtr handle) { _h = handle; }
 
     public byte ReadPort(ushort port) {
         _in1[0] = port;
@@ -308,6 +427,31 @@ public sealed class ProjectHookEcFast {
         return false;
     }
 
+    private void DrainObf() {
+        for (int i = 0; i < 4; i++) {
+            byte s = ReadPort(0x66);
+            LastStatus = s;
+            if ((s & 0x01) == 0) return;
+            ReadPort(0x62);
+        }
+    }
+
+    private bool BeginBurst() {
+        if (!WaitIbfClear(800)) return false;
+        WritePort(0x66, 0x82);
+        if (WaitObfSet(100)) ReadPort(0x62);
+        return true;
+    }
+
+    private void ExitBurstSafe() {
+        try {
+            if (WaitIbfClear(400)) {
+                WritePort(0x66, 0x83);
+                WaitIbfClear(400);
+            }
+        } catch { }
+    }
+
     public int ReadEcRam(byte addr) {
         InitStatus = ReadPort(0x66);
         ThreadPriority prev = Thread.CurrentThread.Priority;
@@ -315,38 +459,22 @@ public sealed class ProjectHookEcFast {
             Thread.CurrentThread.Priority = ThreadPriority.Highest;
             for (int attempt = 1; attempt <= 20; attempt++) {
                 bool useBurst = (attempt % 2) == 1;
-                if ((ReadPort(0x66) & 0x01) != 0) ReadPort(0x62);
-
-                if (useBurst) {
-                    if (!WaitIbfClear(800)) continue;
-                    WritePort(0x66, 0x82);
-                    if (WaitObfSet(80)) ReadPort(0x62);
-                }
-
-                if (!WaitIbfClear(800)) {
-                    if (useBurst) { WaitIbfClear(200); WritePort(0x66, 0x83); }
-                    continue;
-                }
-                WritePort(0x66, 0x80);
-
-                if (!WaitIbfClear(800)) {
-                    if (useBurst) { WaitIbfClear(200); WritePort(0x66, 0x83); }
-                    continue;
-                }
-                WritePort(0x62, addr);
-
-                if (WaitObfSet(1200)) {
-                    byte val = ReadPort(0x62);
+                bool inBurst = false;
+                try {
+                    DrainObf();
                     if (useBurst) {
-                        WaitIbfClear(400);
-                        WritePort(0x66, 0x83);
+                        if (!BeginBurst()) continue;
+                        inBurst = true;
                     }
-                    return val;
-                }
-
-                if (useBurst) {
-                    WaitIbfClear(400);
-                    WritePort(0x66, 0x83);
+                    if (!WaitIbfClear(800)) continue;
+                    WritePort(0x66, 0x80);
+                    if (!WaitIbfClear(800)) continue;
+                    WritePort(0x62, addr);
+                    if (WaitObfSet(1200)) {
+                        return ReadPort(0x62);
+                    }
+                } finally {
+                    if (inBurst) ExitBurstSafe();
                 }
             }
             return -1;
@@ -359,20 +487,25 @@ public sealed class ProjectHookEcFast {
         ThreadPriority prev = Thread.CurrentThread.Priority;
         try {
             Thread.CurrentThread.Priority = ThreadPriority.Highest;
-            if ((ReadPort(0x66) & 0x01) != 0) ReadPort(0x62);
-            if (!WaitIbfClear(800)) throw new Exception(string.Format("IBF timeout before 0x82 (status=0x{0:X2})", LastStatus));
-            WritePort(0x66, 0x82);
-            if (WaitObfSet(80)) ReadPort(0x62);
-
-            if (!WaitIbfClear(800)) throw new Exception(string.Format("IBF timeout before 0x81 (status=0x{0:X2})", LastStatus));
-            WritePort(0x66, 0x81);
-            if (!WaitIbfClear(800)) throw new Exception(string.Format("IBF timeout before addr (status=0x{0:X2})", LastStatus));
-            WritePort(0x62, addr);
-            if (!WaitIbfClear(800)) throw new Exception(string.Format("IBF timeout before val (status=0x{0:X2})", LastStatus));
-            WritePort(0x62, val);
-            WaitIbfClear(800);
-            WritePort(0x66, 0x83);
-            WaitIbfClear(400);
+            for (int attempt = 1; attempt <= 10; attempt++) {
+                bool inBurst = false;
+                try {
+                    DrainObf();
+                    if (!BeginBurst()) continue;
+                    inBurst = true;
+                    if (!WaitIbfClear(800)) continue;
+                    WritePort(0x66, 0x81);
+                    if (!WaitIbfClear(800)) continue;
+                    WritePort(0x62, addr);
+                    if (!WaitIbfClear(800)) continue;
+                    WritePort(0x62, val);
+                    WaitIbfClear(800);
+                    return;
+                } finally {
+                    if (inBurst) ExitBurstSafe();
+                }
+            }
+            throw new Exception(string.Format("WriteEcRam(0x{0:X2},0x{1:X2}) failed after 10 attempts (lastStatus=0x{2:X2})", addr, val, LastStatus));
         } finally {
             Thread.CurrentThread.Priority = prev;
         }
@@ -382,7 +515,7 @@ public sealed class ProjectHookEcFast {
         Add-Type -TypeDefinition $cs
     }
 
-    $mutex = New-Object -TypeName System.Threading.Mutex -ArgumentList $false, "Global\Access_EC"
+    $mutex = New-SharedMutex -Name "Global\Access_EC"
     try {
         $owned = $mutex.WaitOne(5000)
     } catch [System.Threading.AbandonedMutexException] {
@@ -392,7 +525,7 @@ public sealed class ProjectHookEcFast {
 
     $hr = -1
     for ($i = 1; $i -le 10; $i++) {
-        $hr = [ProjectHookEcFast]::Open([ref]$handle)
+        $hr = [ProjectHookEcBridgeV2]::Open([ref]$handle)
         if ($hr -ge 0) {
             Write-Log ("pawnio_open OK on attempt " + $i)
             break
@@ -405,10 +538,10 @@ public sealed class ProjectHookEcFast {
     }
 
     $blobLen = New-Object System.UIntPtr([uint64]$bytes.Length)
-    $hr = [ProjectHookEcFast]::Load($handle, $bytes, $blobLen)
+    $hr = [ProjectHookEcBridgeV2]::Load($handle, $bytes, $blobLen)
     if ($hr -lt 0) { throw ("pawnio_load failed: 0x" + ("{0:X8}" -f $hr)) }
 
-    $ec = New-Object ProjectHookEcFast($handle)
+    $ec = New-Object ProjectHookEcBridgeV2($handle)
 
     # Compal adapter code lives at EC XRAM 0xF404 == ACPI EC offset 0x04 (0xFC7E0804)
     [byte]$ecOffset = 0x04
@@ -424,8 +557,8 @@ public sealed class ProjectHookEcFast {
         Write-Output $msg
         Write-Log $msg
     } else {
-        if (-not $Force -and $before -ne 0x06 -and $before -ne 0x08 -and $before -ne $TargetValue) {
-            throw ("Safety abort: expected EC RAM 0x04 = 0x06/0x08 (or 0x" + ("{0:X2}" -f $TargetValue) + "), got 0x" + ("{0:X2}" -f $before) + ". Use -Force to override.")
+        if (-not $Force -and $before -ne 0x06 -and $before -ne 0x08 -and $before -ne 0x0A -and $before -ne $TargetValue) {
+            throw ("Safety abort: expected EC RAM 0x04 = 0x06/0x08/0x0A (or 0x" + ("{0:X2}" -f $TargetValue) + "), got 0x" + ("{0:X2}" -f $before) + ". Use -Force to override.")
         }
 
         if ($before -eq $TargetValue) {
@@ -472,7 +605,7 @@ catch {
     throw
 }
 finally {
-    if ($handle -ne [IntPtr]::Zero) { [void][ProjectHookEcFast]::Close($handle) }
+    if ($handle -ne [IntPtr]::Zero) { [void][ProjectHookEcBridgeV2]::Close($handle) }
     if ($mutex -ne $null) {
         if ($owned) { try { $mutex.ReleaseMutex() } catch { } }
         $mutex.Dispose()

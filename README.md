@@ -8,17 +8,22 @@
 [![Buy Me a Coffee](https://img.shields.io/badge/Donate-Buy%20Me%20a%20Coffee%20%E2%98%95-FFDD00?style=flat-square&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/faxcon94)
 
 > [!NOTE]
-> **Local Changes on Top of Upstream `v0.3.0` (`SmbusIinFix` — Added `180W` Profile):**
-> Only [`SmbusIinFix/smbus_iin_ctl.ps1`](SmbusIinFix/smbus_iin_ctl.ps1) and [`SmbusIinFix/smbus_iin_daemon.ps1`](SmbusIinFix/smbus_iin_daemon.ps1) were modified (`ProjectHookFix`, `ACTPFix`, and all updater scripts remain untouched):
-> - **New `180W` profile (`0x1200`):** Added `"180W"` alongside `160W` (`0x1000`, default) and `170W` (`0x1100`, fallback) in `smbus_iin_ctl.ps1` (`ValidateSet` + `$ProfileMap`), targeting `IIN_HOST` (`0x3F`) = **`0x1200`** (`4608 × 2 = 9216 mA` effective @ `5 mΩ` shunt, **`~179.7 W` / `~180 W DC @ 19.5 V`**).
-> - **Updated safe target ceiling:** Raised `$MaxSafeTarget` from `0x1100` to **`0x1200`** in `smbus_iin_daemon.ps1` so `0x1200` is accepted cleanly on config load, hot-reload, and downgrade transitions, while `$MaxStockRead = 0x1200` (inclusive) continues to reject reads `> 0x1200` as out-of-range/glitch reads.
-> - **All `v0.3.0` safety features preserved:** `SmbusIinEcBridgeV3` atomic burst writes/pair reads, mandatory `0x3F` readback verification, 5× retry logic, 150 ms default polling, CIM/WMI variant verification, and legacy `v0.2.0` (`"180W"` + `0x1100` → `"170W"`) migration.
-> - **Usage & adapter note:** Use a **230 W barrel adapter** for the `180W` profile (`~179.7 W DC` leaves minimal OCP margin on a 180 W brick). Install directly from this local folder (`.\SmbusIinFix\smbus_iin_ctl.ps1 -Action Install -Profile 180W`) or switch with `-Action SetProfile -Profile 180W` — avoid the upstream GitHub Release one-liner or `-Action Update`, which would overwrite these local changes with upstream `v0.3.0`.
+> **Local Changes on Top of Upstream `v0.3.0` (`v0.3.1-fork`):**
+> - **Model-Aware Wattage Profiles, Interactive Selector & Hard Safety Caps:** All three packages (`SmbusIinFix`, `ACTPFix`, `ProjectHookFix`) detect your exact Acer Nitro variant (fast Registry SMBIOS `HKLM:\HARDWARE\DESCRIPTION\System\BIOS` lookup with CIM/WMI fallback), display tailored GPU TGP / adapter / wattage guidance, open an interactive selector when run without explicit wattage flags, and enforce per-model ceilings:
+>   - **`SmbusIinFix` (`150W` / `160W` / `170W` / `180W`):** Targets TI `BQ24780S` `IIN_HOST` (`0x3F`) @ `5 mΩ` shunt (`0x0F00`..`0x1200`). **Hard ceiling = `180W` (`0x1200` / `9216 mA` / ~179.7 W DC)** — dangerous >180 W / 230 W profiles are strictly blocked even with `-Force`. Slim 20 mm **`ANV16S-71`** is capped at **`170W` (`0x1100`)** unless `-Force` is passed. Use at least a **180 W** barrel adapter for `150W`–`170W`, and a **230 W** barrel adapter for `180W`. *(Live testing note: **only `ANV16-42` (`KH62H`)** has been live-tested at `180W` [`0.00 W` battery drain].)*
+>   - **`ACTPFix` (`0x07` [180 W] / `0x08` [230 W]):** Compact `ANV15-*`, slim `ANV16S-41`/`ANV16S-61`, and live-untested `ANV17-I31` are capped at **`0x07` (180 W)** unless `-Force` is passed; `0x08` (230 W) is allowed without `-Force` only on `ANV16-72` (with a 230 W+ brick).
+>   - **`ProjectHookFix` (`ANV16-41`):** Strict allowlist for **`0x08` (180 W, default for 180 W bricks)** and **`0x0A` (230 W, original BIOS 1.04 factory code for 230 W bricks)**.
+> - **New CLI Actions (`SmbusIinFix`):** Added **`-Action Recommend`** (read-only cross-model recommendation without Admin), **`-Action Restart`** (clean stop + restart + verified startup diagnostic readiness via `Start-DaemonAndVerify`), and **`-Action CheckUpstream`** (safe read-only upstream release check).
+> - **Fork-Safe Read-Only Upstream Check (Auto-Overwrite Updater Removed):** Removed the upstream auto-download/overwrite updater scripts (`*_updater.ps1`), background Toast tasks, and `acernitrofix://` registry URI handler so upstream releases never overwrite this fork (legacy upstream updater tasks/keys are cleaned up automatically during `Install`/`Uninstall`). Use `-Action CheckUpstream` (or `-CheckUpstream` in `ACTPFix`/`ProjectHookFix`) to check upstream `Faxcon/acer-nitro-power-limit-unlock` releases without overwriting local files.
+> - **Reliability, Timing & Security Fixes Across All Three Packages:**
+>   - `SmbusIinFix`: `SmbusIinEcBridgeV4` (atomic 4-byte `0x62..0x65` mailbox read, guaranteed ACPI Burst `0x83` exit in `finally`, `Stopwatch`-bounded SMBus waits, null-handle protection, OS battery charging telemetry), PID-reuse bug fix (`Win32_Process` verification + safe CIM-failure fallback), USB-C PD Standby with zero SMBus traffic/log spam, `$knownStockIin` update on confirmed drops, cold-boot PawnIO open retries, logged headless `SYSTEM` startup errors, NTP-safe `stop.flag` + monotonic `Stopwatch` timers, atomic `config.json` writes preserving `StandbyIntervalMs`, non-blocking `-Action Status`, and `-DiagnosticOnly` isolated from daemon log.
+>   - `ACTPFix` & `ProjectHookFix`: `ActpEcBridgeV2` / `ProjectHookEcBridgeV2` (`WriteEcRam` 10× retries + guaranteed burst `finally`), Modern Standby wake trigger (`Kernel-Power` Event ID `507`), boot-only task delay, fast non-admin fail-fast, 512 KB log rotation, `WorldSid` mutex ACL, and `ProjectHookFix` `SYSTEM` SID (`S-1-5-18`) detection fix.
+>   - Security (all 3 packages): NTFS ACL hardening on `%ProgramData%` install directories (`SYSTEM` + `Administrators` FullControl, `Users` ReadAndExecute only) and official `Program Files\PawnIO` DLL preference order.
 
 A comprehensive technical guide covering the root causes of the **~135 W input power limit** and **Hybrid Power battery drain** observed across Acer Nitro V15, V16, V16S, and V17 laptops, along with safe runtime unlock solutions, a full BIOS/model compatibility matrix, and setup instructions.
 
 > [!IMPORTANT]
-> The tools in this repository **do not modify or flash your BIOS**. They adjust Embedded Controller (EC) or Charger IC power-limit registers at runtime over standard ACPI EC I/O ports (`0x62` / `0x66`) using the official signed **PawnIO** driver (`LpcACPIEC.bin`) on Windows—keeping Windows **Core Isolation (Memory Integrity) ON** *(Linux support is planned for the future)*. Every script verifies your **laptop model variant (CIM/WMI)** and hardware register state before writing, Scheduled Tasks re-apply or maintain the configuration automatically at boot, logon, and wake from Sleep/Hibernate, and **user-approved GitHub Release update notifications** (Windows Toast with one-click update + CLI) keep installations current while preserving your settings.
+> The tools in this repository **do not modify or flash your BIOS**. They adjust Embedded Controller (EC) or Charger IC power-limit registers at runtime over standard ACPI EC I/O ports (`0x62` / `0x66`) using the official signed **PawnIO** driver (`LpcACPIEC.bin`) on Windows—keeping Windows **Core Isolation (Memory Integrity) ON** *(Linux support is planned for the future)*. Every script verifies your **laptop model variant (CIM/WMI)**, enforces **per-model safe wattage ceilings**, hardens install folder NTFS permissions, and uses Scheduled Tasks to re-apply or maintain the configuration automatically at boot, logon, and wake from Sleep/Hibernate/Modern Standby.
 
 ---
 
@@ -76,7 +81,7 @@ Instead, our scripts use the signed kernel driver **[PawnIO](https://pawnio.eu)*
     - **Everyday use:** `0x02 = 135 W`, **`0x07 = 180 W`**, **`0x08 = 230 W`**; *(Warning: **`0x06` [100 W] maps to `0x0280` [640] in the Charger `IIN_HOST` table—never write `0x06`**; `actpfix_pawnio.ps1` now blocks `0x06` automatically)*.
   - Deep EC audits and live testing on **`ANV16-72` (`ZPI_V1_50`, verified working)** plus deep EC audits on **`ANV16S-61` (`ZPQf`/`ZPQ2f`)** confirmed **zero runtime resets** of `EC[0x056D]` (no `SMPR` polling needed—**`ACTPFix`** is the complete solution). Unlike Compal `KH62H`/`KH62K`, their Charger `IIN_HOST` tables (`0x07 -> 0x1180`, `0x08 -> 0x1600`) and DXE/SMM current tables (`0x07 -> 9470 mA`, `0x08 -> 12110 mA`) are **unlocked** (no `0xFF` entries).
 - **How We Bypass It:**  
-  `ACTPFix/actpfix_pawnio.ps1` verifies the laptop variant, then uses a zero-allocation, `ThreadPriority.Highest` C# helper (`PawnEcFast2`) with **ACPI Burst Mode (`0x82`/`0x83`)** to avoid Windows `acpi.sys` SCI interrupt race timeouts (`OBF` timeout):
+  `ACTPFix/actpfix_pawnio.ps1` verifies the laptop variant and model wattage limits, then uses a zero-allocation, `ThreadPriority.Highest` C# helper (`ActpEcBridgeV2`) with **ACPI Burst Mode (`0x82`/`0x83`, guaranteed cleanup in `finally`)** to avoid Windows `acpi.sys` SCI interrupt race timeouts (`OBF` timeout):
   1. Reads `EC RAM 0x6D` first as a safety check (aborts unless `Before` is `0x02` or already at target, unless `-Force` is passed; supports `-ReadOnly` for safe inspection).
   2. Writes **`0x07` (`180 W`)** by default (or **`0x08` (`230 W`)** with `-TargetValue 0x08`) and reads back to confirm.
 
@@ -88,12 +93,13 @@ Instead, our scripts use the signed kernel driver **[PawnIO](https://pawnio.eu)*
   Although direct EC Flash/MMIO regions are locked, the EC's ACPI SMBus mailbox (**`SMPR` `EC[0xF460..0xF488]`**, commands `0x08` WriteWord / `0x09` ReadWord) works over **PawnIO + `LpcACPIEC.bin`**:
   - **Verified Hardware & `5 mΩ` Shunt Scaling:** On SMBus channel `0`, slave `0x12`, the Charger IC reports `0xFE = 0x0040` (**Texas Instruments**) and `0xFF = 0x0038` (**`BQ24780S` / `BQ2478x`**). Because `KH62H` (`0x1483d`, `EC[0xF7FC] = 0x05`) scales table values by `0.5×` and the board uses `Rac = 5 mΩ`, **effective input current = `2 × register value`**:
     - `0x0CC0` (`3264 × 2 = 6528 mA`, ~127 W DC @ 19.5 V — EC stock 135 W profile)
-    - **`0x1000`** (`4096 × 2 = 8192 mA`, **~160 W DC @ 19.5 V** — **`160W` default profile**)
-    - **`0x1100`** (`4352 × 2 = 8704 mA`, **~170 W DC @ 19.5 V** — **`170W` optional profile**, leaving ~10 W / ~0.5 A OCP headroom on standard 180 W bricks)
-    - **`0x1200`** (`4608 × 2 = 9216 mA`, **~180 W DC @ 19.5 V** — **`180W` optional profile**, for **230 W** barrel adapters)
-  - **Contention-Resilient Watchdog Loop (`v0.3.0`):** Because the EC charger loop resets `0x3F` back to `0x0CC0` periodically (~4–5 s on `KH62H`, ~5.4–7.9 s on Intel `$KH63U`), **`SmbusIinFix`** leaves `EC[0x04]` at stock `0x06` and runs a `SYSTEM` daemon (`SmbusIinFix/smbus_iin_daemon.ps1`) with variant verification, fail-safe hardware ID checks, atomic ACPI Burst SMBus mailbox access (`SmbusIinEcBridgeV3`), mandatory write readback verification, and SMBus glitch filtering:
+    - **`0x0F00`** (`3840 × 2 = 7680 mA`, **~150 W DC @ 19.5 V** — **`150W` conservative profile**, lowest VRM/brick heat, min 180 W brick)
+    - **`0x1000`** (`4096 × 2 = 8192 mA`, **~160 W DC @ 19.5 V** — **`160W` balanced default profile**, min 180 W brick)
+    - **`0x1100`** (`4352 × 2 = 8704 mA`, **~170 W DC @ 19.5 V** — **`170W` max safe profile for 180 W bricks** [~10 W OCP headroom] & recommended ceiling for slim **`ANV16S-71`**)
+    - **`0x1200`** (`4608 × 2 = 9216 mA`, **~180 W DC @ 19.5 V** — **`180W` hard ceiling profile**, **requires a 230 W barrel adapter**; values `> 0x1200` / >180 W are strictly blocked to protect 135 W-class motherboard DC-in stages)
+  - **Contention-Resilient Watchdog Loop (`SmbusIinEcBridgeV4`):** Because the EC charger loop resets `0x3F` back to `0x0CC0` periodically (~4–5 s on `KH62H`, ~5.4–7.9 s on Intel `$KH63U`), **`SmbusIinFix`** leaves `EC[0x04]` at stock `0x06` and runs a `SYSTEM` daemon (`SmbusIinFix/smbus_iin_daemon.ps1`) with variant + per-model wattage ceiling verification, boot PawnIO open retries, fail-safe hardware ID checks, atomic ACPI Burst SMBus mailbox access (`SmbusIinEcBridgeV4` with single 4-byte response/echo read and guaranteed `finally` burst exit), mandatory write readback verification, monotonic `Stopwatch` timers, and SMBus glitch filtering:
     - **Active (Barrel AC `EC[0x04] == 0x06`):** Polls every **`150 ms`** (releasing `Global\Access_EC` between ticks so HWiNFO64 and NitroSense run smoothly).
-    - **Standby (Battery / USB-C PD):** Switches to **`1500 ms` OS-only check** (`GetSystemPowerStatus`) with **zero SMBus traffic**, and automatically resumes when barrel AC is reconnected or after Sleep/Hibernation/Modern Standby resume.
+    - **Standby (Battery / USB-C PD):** On battery, OS-only `GetSystemPowerStatus` every `1500 ms`; on USB-C PD (`ACLine=1`, `EC[0x04] != 0x06`), checks only `EC[0x04]` with **zero SMBus traffic and zero log spam**, and automatically resumes when barrel AC is reconnected or after Sleep/Hibernation/Modern Standby resume.
   - **Hardware Coverage:** Live testing on `ANV16-42` (`KH62H`) and `ANV16S-71` (`$KH63U`) confirmed TI `BQ24780S` (`0x0040`/`0x0038`) + `5 mΩ` shunt scaling and successful `IIN_HOST` enforcement. All four AMD packages (`ANV16-42`, `ANV16-61`, `ANV17-41`, `ANV17-61`) contain byte-identical **`KH62H.bin`** (Phoenix/Hawk) and **`KH62K.bin`** (Strix/Krackan) images, and Intel Compal **`ANV16S-71`** (`EC+0x086c0`) and **`ANV16-71`** (`EC+0x082db`) share the same `>135 W` `0xFF` lock + `SMPR` mailbox architecture.
 
 ### 2.4. Exceptions & Special Cases
@@ -106,25 +112,26 @@ Instead, our scripts use the signed kernel driver **[PawnIO](https://pawnio.eu)*
 
 ## 3. Device & BIOS Variant Compatibility Matrix
 
-| Model / Variant | Platform & ODM | Analyzed BIOS File / Version | Power Limit Mechanism | Applicable Fix | Live Test Status |
+| Model / Variant | Platform & ODM | Analyzed BIOS File / Version | Power Limit Mechanism | Applicable Fix & Safe Limits | Live Test Status |
 |---|---|---|---|---|---|
-| **ANV16-41** | AMD (Phoenix Zen4) / Compal | `anv16-41_1.05_bios.bin` (`V1.05 $JH6FH`) | `ProjectHookDxe`: EC `0x04 = 0x06` (**135 W**) | **`ProjectHookFix`** (`0x04 <- 0x0A`) | **✅ Live-tested (Working)** |
-| **ANV16-42 / ANV16-61 (`KH62H`)** | AMD (Phoenix-Hawk Zen4) / Compal | `KH62H.bin` (`V1.11`, `V1.15`, identical across 42/61) | `EC[0x04]=0x06`, EC ROM `0x8682` `>135 W` tags `0xFF`, EC resets BQ24780S `0x3F` to `0x0CC0` (~127 W DC @ `5 mΩ`) every ~4–5 s | **`SmbusIinFix`** (`SMPR` `0x3F <- 0x1000/0x1100`, `160W`/`170W`) *(Do NOT use `ProjectHookFix`)* | **✅ Live-verified mechanism** *(Turbo drain stopped on `ANV16-42` `0x06 + 0x1000`)* |
-| **ANV16-42 / ANV16-61 (`KH62K`)** | AMD (Strix-Krackan Zen5) / Compal | `KH62K.bin` (`V1.15`, identical across 42/61) | Same `0x04 = 0x06` + `0x8682` / `82 3f 00 05` / `SMPR` architecture as `KH62H` | **`SmbusIinFix`** (`160W` / `170W`) *(Do NOT use `ProjectHookFix`)* | ⏳ Not live-tested yet *(Statically compatible with `SmbusIinFix`)* |
-| **ANV17-41 / ANV17-61** (`KH62H` V1.15) | AMD (Phoenix-Hawk Zen4) / Compal | `KH62H.bin` (`V1.15`, byte-identical to `ANV16-42` / `ANV16-61`) | `ProjectHookDxe` `EC[0x04]=0x06` (**135 W**); EC ROM `0x8682` `>135 W` tags `0xFF`; EC resets BQ24780S `0x3F` to `0x0CC0` every ~4–5 s | **`SmbusIinFix`** (`160W` / `170W`, keep `EC[0x04]=0x06`) *(Do NOT use `ProjectHookFix` alone)* | ⏳ Not live-tested yet *(statically byte-identical to `ANV16-42` `KH62H`)* |
-| **ANV17-41 / ANV17-61** (`KH62K` V1.15) | AMD (Strix-Krackan Zen5) / Compal | `KH62K.bin` (`V1.15`, byte-identical to `ANV16-42` / `ANV16-61`) | Same `EC[0x04]=0x06` + `0x8682` / `82 3f 00 05` / `SMPR` architecture as `KH62H` | **`SmbusIinFix`** (`160W` / `170W`, keep `EC[0x04]=0x06`) *(Do NOT use `ProjectHookFix` alone)* | ⏳ Not live-tested yet *(statically compatible with `SmbusIinFix`)* |
-| **ANV15-41** | AMD (Rembrandt Zen3+) / Quanta | `ZYT.fd` (`V1.52 $ZYT1`, EC `ZYT $1.11`) | `A01ODMDxe` + EC `0x056D = 0x02` (**135 W**) | **`ACTPFix`** (`0x6D <- 0x07`) | **✅ Live-tested (RWEverything + PawnIO, Working)** |
-| **ANV15-42** | AMD (Phoenix Zen4) / Quanta | `ZYTA.fd` (`V1.26 $ZYTA`, EC `ZYTA $1.07`) | `A01ODMDxe` + EC `0x056D = 0x02` (**135 W**) | **`ACTPFix`** (`0x6D <- 0x07`) | ⏳ Not live-tested yet *(Statically compatible — expected to work)* |
-| **ANV15-A31** | AMD (Rembrandt Zen3+) / Quanta | `ZKB.fd` (`V1.05 $ZKB`, EC `ZKB $1.05`) | `A01ODMDxe` + SMM + EC `0x056D = 0x02` (**135 W**) | **`ACTPFix`** (`0x6D <- 0x07`) | ⏳ Not live-tested yet *(Statically compatible — expected to work)* |
-| **ANV16S-41** | AMD (Zen5 / Zen4 R5 240) / Quanta | `ZPQf.fd`, `ZPQ2f.fd` (`V1.14`, EC `ZPM $1.08`, twin) | EC boots `0x08`, but `A01ODMDxe` overwrites `ACTP` (`0x056D`) to `0x02` (**135 W**) at boot; no periodic reset; Charger `IIN_HOST` `0x07`/`0x08` unlocked | **`ACTPFix`** (`0x6D <- 0x07` or `-TargetValue 0x08`) *(never write `0x06`)* | ⏳ Not live-tested yet *(Deep-audited & statically confirmed for `ACTPFix`)* |
-| **ANV16S-61** | AMD (Zen5 / Zen4) / Quanta | `ZPQf.fd`, `ZPQ2f.fd` (`V1.14`, twin) | EC boots `0x08`, but `A01ODMDxe` overwrites `ACTP` (`0x056D`) to `0x02` (**135 W**) at boot; no periodic reset; Charger `IIN_HOST` `0x07`/`0x08` unlocked | **`ACTPFix`** (`0x6D <- 0x07` or `-TargetValue 0x08`) *(never write `0x06`)* | ⏳ Not live-tested yet *(Deep-audited & statically confirmed for `ACTPFix`)* |
-| **ANV16-A31** | AMD (Zen5 / Zen4) / Quanta (`ITE51300`) | `ZKPf.fd`, `ZKP2f.fd` (`V1.05`) | `A01ODMDxe`: **`ACTP = 0x07` (180 W)** | **Not needed** *(No 135 W lock)* | ℹ️ Factory 180 W |
-| **ANV15-51** | Intel (ADL / RPL-P) / Quanta | `ZYPf.fd`, `ZYQf.fd` (`V1.53`) | `A01ODMDxe` + SMM + EC `0x056D = 0x02` (**135 W**) | **`ACTPFix`** (`0x6D <- 0x07`) | **✅ Live-tested (Working)** |
-| **ANV15-52** | Intel (ADL / RPL-P) / Quanta | `ZYPf.fd`, `ZYQf.fd` (`V1.53`) | `A01ODMDxe` + SMM + EC `0x056D = 0x02` (**135 W**) | **`ACTPFix`** (`0x6D <- 0x07`) | **✅ Live-tested (Working)** |
-| **ANV16-72** | Intel (ADL / RPL-P) / Quanta | `ZPI_V1_50.fd` (`V1.50 $ZPI`, EC `ZPIA$1.03`) | `A01ODMDxe` + EC boot `ACTP` (`0x056D`) = `0x02` (**135 W**); no periodic reset; Charger `IIN_HOST` `0x07`/`0x08` unlocked | **`ACTPFix`** (`0x6D <- 0x07` or `-TargetValue 0x08`) *(never write `0x06`)* | **✅ Live-tested (Working)** *(0x6D: 0x02 → 0x07; SMPR polling not needed)* |
-| **ANV16-71** | Intel (ADL-PX / RPL) / Compal | `abobios.bin` (`V1.11 $KH62T`, `COMPAL_JH63T`) | No DXE lock; EC+`0x082db` `>135 W` Charger `IIN_HOST` tags `0xFF` (`0x3F=0x0CC0` @ `5 mΩ`, periodic EC reset); `EC[0xEC17]=135 W` & `EC[0xF668/69]` hardcoded `53/45` | **`SmbusIinFix` (Expected)** *(via `SMPR` `0x3F <- 0x1000/0x1100`, `160W`/`170W`, keeping `EC[0x04]=0x06`; do NOT use `ProjectHookFix` alone)* | ⏳ Not live-tested yet *(Statically matches `SmbusIinFix` `SMPR`)* |
-| **ANV17-I31** (`ITE51300-SB-V.002`, new) | Intel (Insyde UEFI) / Quanta (`ITE51300-SB`) | `ME_BIOS.bin` (`d5bd54357b8f`, Insyde; EC `ITE51300-SB-V.00220251025`) | **No DXE `ACTP=0x02` write / no `A01ODMDxeDriver` / no charger `SMPR` lock**; EC version block structurally identical to `ANV16-A31` `ZKPf`/`ZKP2f`; ACPI `0x62/0x66` | **Quanta ACTP `0x6D <- 0x07` / `0x08`** (run `actpfix_pawnio.ps1 -ReadOnly` first) | ⏳ Not live-tested yet *(static analysis only)* |
-| **ANV16S-71** | Intel (ADL / RPL-P) / Compal | `abobios.bin` (`V1.06 $KH63U`, `BALTIKA_L151`) | No DXE lock; EC+`0x086c0` `>135 W` Charger `IIN_HOST` tags `0xFF` (`0x3F=0x0CC0` @ `5 mΩ`, periodic EC reset ~5.4–7.9 s) | **`SmbusIinFix`** *(via `SMPR` `0x3F <- 0x1000/0x1100`, `160W`/`170W`, keeping `EC[0x04]=0x06`; do NOT use `ProjectHookFix` alone)* | **✅ Hardware & v0.3.0 SMBus bridge verified** *(TI `0x0040/0x0038` + `5 mΩ` confirmed)* |
+| **ANV16-41** | AMD (Phoenix Zen4, 85 W GPU) / Compal | `anv16-41_1.05_bios.bin` (`V1.05 $JH6FH`) | `ProjectHookDxe`: EC `0x04 = 0x06` (**135 W**) | **`ProjectHookFix`** (`0x08` [180 W] for 180 W brick; `0x0A` [230 W, BIOS 1.04 default] for 230 W brick) | **✅ Live-tested (Working)** |
+| **ANV16-42 (`KH62H`)** | AMD (Phoenix-Hawk Zen4, up to 95 W GPU) / Compal | `KH62H.bin` (`V1.11`, `V1.15`) | `EC[0x04]=0x06`, EC ROM `0x8682` `>135 W` tags `0xFF`, EC resets BQ24780S `0x3F` to `0x0CC0` (~127 W DC @ `5 mΩ`) every ~4–5 s | **`SmbusIinFix`** (`150W`–`170W` w/ 180 W brick; **`180W` max w/ 230 W brick**; >180 W blocked; do NOT use `ProjectHookFix`) | **✅ Live-tested at `180W` (`0x1200`)** *(only model live-tested at `180W` — `0.00 W` drain; also verified at `160W`)* |
+| **ANV16-61 (`KH62H`)** | AMD (Phoenix-Hawk Zen4, 85–95 W GPU) / Compal | `KH62H.bin` (`V1.11`, `V1.15`, byte-identical to `ANV16-42`) | Same `EC[0x04]=0x06` + `0x8682` `0xFF` lock + periodic `0x0CC0` reset as `ANV16-42` `KH62H` | **`SmbusIinFix`** (`150W`–`170W` w/ 180 W brick; **`180W` max w/ 230 W brick**; >180 W blocked; do NOT use `ProjectHookFix`) | ⏳ Not live-tested yet *(byte-identical `KH62H` to `ANV16-42`; **not live-tested at `180W`**)* |
+| **ANV16-42 / ANV16-61 (`KH62K`)** | AMD (Strix-Krackan Zen5, 85–95 W GPU) / Compal | `KH62K.bin` (`V1.15`, identical across 42/61) | Same `0x04 = 0x06` + `0x8682` / `82 3f 00 05` / `SMPR` architecture as `KH62H` | **`SmbusIinFix`** (`150W`–`170W` w/ 180 W brick; **`180W` max w/ 230 W brick**; >180 W blocked) | ⏳ Not live-tested yet *(Statically compatible with `SmbusIinFix`; **not live-tested at `180W`**)* |
+| **ANV17-41 / ANV17-61** (`KH62H` V1.15) | AMD (Phoenix-Hawk Zen4, 85–95 W GPU) / Compal | `KH62H.bin` (`V1.15`, byte-identical to `ANV16-42` / `ANV16-61`) | `ProjectHookDxe` `EC[0x04]=0x06` (**135 W**); EC ROM `0x8682` `>135 W` tags `0xFF`; EC resets BQ24780S `0x3F` to `0x0CC0` every ~4–5 s | **`SmbusIinFix`** (`150W`–`170W` w/ 180 W brick; **`180W` max w/ 230 W brick**; >180 W blocked) | ⏳ Not live-tested yet *(byte-identical `KH62H` to `ANV16-42`; **not live-tested at `180W`**)* |
+| **ANV17-41 / ANV17-61** (`KH62K` V1.15) | AMD (Strix-Krackan Zen5, 85–95 W GPU) / Compal | `KH62K.bin` (`V1.15`, byte-identical to `ANV16-42` / `ANV16-61`) | Same `0x04 = 0x06` + `0x8682` / `82 3f 00 05` / `SMPR` architecture as `KH62H` | **`SmbusIinFix`** (`150W`–`170W` w/ 180 W brick; **`180W` max w/ 230 W brick**; >180 W blocked) | ⏳ Not live-tested yet *(Statically compatible with `SmbusIinFix`; **not live-tested at `180W`**)* |
+| **ANV15-41** | AMD (Rembrandt Zen3+, 65–75 W GPU) / Quanta | `ZYT.fd` (`V1.52 $ZYT1`, EC `ZYT $1.11`) | `A01ODMDxe` + EC `0x056D = 0x02` (**135 W**) | **`ACTPFix`** (**`0x07` [180 W] ONLY**; `0x08` blocked w/o `-Force`) | **✅ Live-tested (RWEverything + PawnIO, Working)** |
+| **ANV15-42** | AMD (Phoenix Zen4, 75 W GPU) / Quanta | `ZYTA.fd` (`V1.26 $ZYTA`, EC `ZYTA $1.07`) | `A01ODMDxe` + EC `0x056D = 0x02` (**135 W**) | **`ACTPFix`** (**`0x07` [180 W] ONLY**; `0x08` blocked w/o `-Force`) | ⏳ Not live-tested yet *(Statically compatible — expected to work)* |
+| **ANV15-A31** | AMD (Rembrandt Zen3+, 65–75 W GPU) / Quanta | `ZKB.fd` (`V1.05 $ZKB`, EC `ZKB $1.05`) | `A01ODMDxe` + SMM + EC `0x056D = 0x02` (**135 W**) | **`ACTPFix`** (**`0x07` [180 W] ONLY**; `0x08` blocked w/o `-Force`) | ⏳ Not live-tested yet *(Statically compatible — expected to work)* |
+| **ANV16S-41** | AMD (Zen5 / Zen4, **Slim**, 85 W GPU) / Quanta | `ZPQf.fd`, `ZPQ2f.fd` (`V1.14`, EC `ZPM $1.08`, twin) | EC boots `0x08`, but `A01ODMDxe` overwrites `ACTP` (`0x056D`) to `0x02` (**135 W**) at boot; no periodic reset; Charger `IIN_HOST` `0x07`/`0x08` unlocked | **`ACTPFix`** (**`0x07` [180 W] recommended**; `0x08` blocked w/o `-Force` on slim chassis; never write `0x06`) | ⏳ Not live-tested yet *(Deep-audited & statically confirmed for `ACTPFix`)* |
+| **ANV16S-61** | AMD (Zen5 / Zen4, **Slim**, 85 W GPU) / Quanta | `ZPQf.fd`, `ZPQ2f.fd` (`V1.14`, twin) | EC boots `0x08`, but `A01ODMDxe` overwrites `ACTP` (`0x056D`) to `0x02` (**135 W**) at boot; no periodic reset; Charger `IIN_HOST` `0x07`/`0x08` unlocked | **`ACTPFix`** (**`0x07` [180 W] recommended**; `0x08` blocked w/o `-Force` on slim chassis; never write `0x06`) | ⏳ Not live-tested yet *(Deep-audited & statically confirmed for `ACTPFix`)* |
+| **ANV16-A31** | AMD (Zen5 / Zen4, 85 W GPU) / Quanta (`ITE51300`) | `ZKPf.fd`, `ZKP2f.fd` (`V1.05`) | `A01ODMDxe`: **`ACTP = 0x07` (180 W)** | **Not needed** *(Factory 180 W — no 135 W lock)* | ℹ️ Factory 180 W |
+| **ANV15-51** | Intel (ADL / RPL-P, 75 W GPU) / Quanta | `ZYPf.fd`, `ZYQf.fd` (`V1.53`) | `A01ODMDxe` + SMM + EC `0x056D = 0x02` (**135 W**) | **`ACTPFix`** (**`0x07` [180 W] ONLY**; `0x08` blocked w/o `-Force`) | **✅ Live-tested (Working)** |
+| **ANV15-52** | Intel (ADL / RPL-P, 65–75 W GPU) / Quanta | `ZYPf.fd`, `ZYQf.fd` (`V1.53`) | `A01ODMDxe` + SMM + EC `0x056D = 0x02` (**135 W**) | **`ACTPFix`** (**`0x07` [180 W] ONLY**; `0x08` blocked w/o `-Force`) | **✅ Live-tested (Working)** |
+| **ANV16-72** | Intel (Core H, 75–85 W GPU) / Quanta | `ZPI_V1_50.fd` (`V1.50 $ZPI`, EC `ZPIA$1.03`) | `A01ODMDxe` + EC boot `ACTP` (`0x056D`) = `0x02` (**135 W**); no periodic reset; Charger `IIN_HOST` `0x07`/`0x08` unlocked | **`ACTPFix`** (`0x07` [180 W] default; `0x08` [230 W] optional w/ 230 W+ brick; never write `0x06`) | **✅ Live-tested (Working)** *(0x6D: 0x02 → 0x07; SMPR polling not needed)* |
+| **ANV16-71** | Intel (Raptor Lake-HX, 85 W GPU) / Compal | `abobios.bin` (`V1.11 $KH62T`, `COMPAL_JH63T`) | No DXE lock; EC+`0x082db` `>135 W` Charger `IIN_HOST` tags `0xFF` (`0x3F=0x0CC0` @ `5 mΩ`, periodic EC reset); `EC[0xEC17]=135 W` & `EC[0xF668/69]` hardcoded `53/45` | **`SmbusIinFix` (Expected)** (`150W`–`170W` w/ 180 W brick; **`180W` max w/ 230 W brick**; >180 W blocked) | ⏳ Not live-tested yet *(Statically matches `SmbusIinFix` `SMPR`; **not live-tested at `180W`**)* |
+| **ANV17-I31** (`ITE51300-SB-V.002`, new) | Intel (Insyde UEFI, 75–95 W GPU) / Quanta (`ITE51300-SB`) | `ME_BIOS.bin` (`d5bd54357b8f`, Insyde; EC `ITE51300-SB-V.00220251025`) | **No DXE `ACTP=0x02` write / no `A01ODMDxeDriver` / no charger `SMPR` lock**; EC version block structurally identical to `ANV16-A31` `ZKPf`/`ZKP2f`; ACPI `0x62/0x66` | **`ACTPFix`** (run `-ReadOnly` first; **`0x07` [180 W]**; `0x08` blocked w/o `-Force`) | ⏳ Not live-tested yet *(static analysis only)* |
+| **ANV16S-71** | Intel (Core H, **Slim 20 mm**, 85 W GPU) / Compal | `abobios.bin` (`V1.06 $KH63U`, `BALTIKA_L151`) | No DXE lock; EC+`0x086c0` `>135 W` Charger `IIN_HOST` tags `0xFF` (`0x3F=0x0CC0` @ `5 mΩ`, periodic EC reset ~5.4–7.9 s) | **`SmbusIinFix`** (`150W`–`160W` recommended; **`170W` max w/o `-Force`** on slim chassis; >180 W blocked) | **✅ Hardware & SMBus bridge verified** *(TI `0x0040/0x0038` + `5 mΩ` confirmed up to `160W`/`170W`; **not live-tested at `180W`**)* |
 
 ---
 
@@ -132,83 +139,61 @@ Instead, our scripts use the signed kernel driver **[PawnIO](https://pawnio.eu)*
 
 > [!NOTE]
 > **Prerequisites & Built-In Protections:**
-> 1. Open **PowerShell as Administrator** for all commands below.
+> 1. Open **PowerShell as Administrator** for install/control commands below.
 > 2. Install the official signed **PawnIO** driver from [https://pawnio.eu](https://pawnio.eu) before running any fix.
-> 3. **Automatic Laptop Variant Check:** All three packages automatically detect your Acer Nitro variant (`ANVxx-xx`) via Windows CIM/WMI and abort safely if you accidentally run the wrong fix for your laptop (pass `-Force` only if you are certain).
-> 4. **Latest Release Downloads & User-Approved Updates:** The one-step installers below automatically fetch the **latest official GitHub Release** (never the `main` development branch). Installed packages also include a lightweight daily/logon **Update Notifier** that displays a one-time Windows Toast notification when a new release is published—clicking **Update Now** opens an elevated updater that preserves your settings (`config.json` & `LpcACPIEC.bin`), removes old files cleanly, and installs the new release. You can opt out anytime with `-DisableUpdateCheck`.
-> 5. **Portable Testing vs. Permanent Installation:** Each fix below includes a **Test Without Installing** section before **Option A (Recommended — Latest Release One-Step Installer)** or **Option B (Manual / Offline)**.
+> 3. **Automatic Laptop Variant & Per-Model Wattage Protection:** All three packages automatically detect your Acer Nitro variant (`ANVxx-xx`) via Windows CIM/WMI, display model-specific GPU TGP / adapter / wattage guidance, open an interactive profile selector when invoked without explicit wattage flags, and abort safely if you run the wrong fix or exceed your laptop's safe wattage cap (pass `-Force` only if you are certain).
+> 4. **Fork-Safe Read-Only Upstream Check:** Install directly from this local fork repository. The old auto-overwrite updater scripts (`*_updater.ps1`) were removed so upstream releases never overwrite your fork. Run `-Action CheckUpstream` (in `SmbusIinFix`) or `-CheckUpstream` (in `ACTPFix`/`ProjectHookFix`) anytime to check if upstream `Faxcon/acer-nitro-power-limit-unlock` published a newer release.
+> 5. **Portable Testing vs. Permanent Installation:** Each fix below includes a **Test Without Installing** section before installing the Scheduled Task.
 
 ---
 
 ### 4.1. ProjectHookFix (`ProjectHookFix/`)
 
-Targets Compal `ANV16-41` with the `ProjectHookDxe` lock (`EC RAM 0x04 <- 0x0A`).
+Targets Compal `ANV16-41` with the `ProjectHookDxe` lock (`EC RAM 0x04 <- 0x08` [180 W] or `0x0A` [230 W]).
 
-- **Verified Working (Live-Tested):** `ANV16-41` (AMD)
+- **Verified Working (Live-Tested):** `ANV16-41` (AMD, GPU TGP up to 85 W, stock 135 W brick)
+- **Recommended Wattages:** `0x08` (**180 W**, default — safe for 180 W & 230 W bricks) or `0x0A` (**230 W**, original BIOS 1.04 factory code — requires a 230 W brick)
 - **Not Supported (Use `SmbusIinFix` Instead):** `ANV16-42`, `ANV16-61`, `ANV17-41`, `ANV17-61`, `ANV16S-71`, `ANV16-71` *(automatically blocked by the built-in variant safety check)*
 
 #### Test Without Installing (Portable / No Scheduled Task)
 ```powershell
-cd "<EXTRACTED_PATH>\ProjectHookFix"
+cd "<REPO_PATH>\ProjectHookFix"
 
 # Optional: Read-only check
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\projecthookfix_pawnio.ps1 -ReadOnly
 
-# Run once without installing or creating a Scheduled Task (0s delay)
-$env:PROJECTHOOKFIX_DELAY = "0"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\projecthookfix_pawnio.ps1
-Remove-Item Env:PROJECTHOOKFIX_DELAY -ErrorAction SilentlyContinue
+# Run once without installing (default 0x08 = 180W, or pass -TargetValue 0x0A for 230W with a 230W brick)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\projecthookfix_pawnio.ps1 -DelaySeconds 0
 ```
 *(To revert back to stock `0x06` / 135 W at any time, simply **restart Windows**.)*
 
-#### Install
-
-**Option A — Download Latest GitHub Release & Install in One Step (Recommended):**
+#### Install (Interactive Selector or Explicit Target)
 ```powershell
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$rel  = Invoke-RestMethod -Uri "https://api.github.com/repos/Faxcon/acer-nitro-power-limit-unlock/releases/latest" -Headers @{"User-Agent"="AcerNitroUnlock"} -UseBasicParsing
-$tag  = $rel.tag_name
-$url  = ($rel.assets | Where-Object { $_.name -like "*.zip" } | Select-Object -First 1).browser_download_url
-if (-not $url) { $url = "https://github.com/Faxcon/acer-nitro-power-limit-unlock/archive/refs/tags/$tag.zip" }
-$zip  = "$env:TEMP\acer-nitro-unlock-$tag.zip"
-$dest = "$env:TEMP\acer-nitro-unlock-$tag"
-Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
-Expand-Archive -Path $zip -DestinationPath $dest -Force
-$pkgDir = (Get-ChildItem -Path $dest -Directory -Recurse -Filter "ProjectHookFix" | Select-Object -First 1).FullName
-Push-Location $pkgDir
+cd "<REPO_PATH>\ProjectHookFix"
+
+# Interactive model-aware selector (lets you choose 0x08 [180W] or 0x0A [230W])
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install_projecthookfix_task.ps1
-Pop-Location
-Remove-Item $zip, $dest -Recurse -Force -ErrorAction SilentlyContinue
+
+# Or non-interactive with explicit target:
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install_projecthookfix_task.ps1 -TargetValue 0x08
 ```
 
-**Option B — From a Manually Downloaded / Extracted Release Folder:**
-```powershell
-cd "<EXTRACTED_PATH>\ProjectHookFix"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install_projecthookfix_task.ps1
-```
-*(Optional: add `-DisableUpdateCheck` to skip background Toast update notifications.)*
-
-#### Verify, Update & Manage
+#### Verify, Check Upstream & Manage
 ```powershell
 # Trigger task & verify log
 Start-ScheduledTask -TaskName "ProjectHookFix (PawnIO)"
 Get-ScheduledTask -TaskName "ProjectHookFix (PawnIO)" | Get-ScheduledTaskInfo
 Get-Content "$env:ProgramData\projecthookfix\projecthookfix.log" -Tail 20
 
-# Check for updates / Update to latest GitHub Release (preserves config & LpcACPIEC.bin)
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\projecthookfix\projecthookfix_updater.ps1" -Action CheckUpdate
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\projecthookfix\projecthookfix_updater.ps1" -Action Update
-
-# Disable / Enable update notifications
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\projecthookfix\projecthookfix_updater.ps1" -Action DisableUpdateCheck
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\projecthookfix\projecthookfix_updater.ps1" -Action EnableUpdateCheck
+# Read-only check for newer upstream releases (never overwrites fork)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\projecthookfix\projecthookfix_pawnio.ps1" -CheckUpstream
 
 # Disable / Enable main scheduled task
 Disable-ScheduledTask -TaskName "ProjectHookFix (PawnIO)"
 Enable-ScheduledTask -TaskName "ProjectHookFix (PawnIO)"
 ```
 
-#### Uninstall (Remove Tasks, Update Notifier & Installed Folder)
+#### Uninstall (Remove Tasks & Installed Folder)
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\projecthookfix\install_projecthookfix_task.ps1" -Uninstall
 ```
@@ -217,15 +202,15 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\projec
 
 ### 4.2. ACTPFix (`ACTPFix/`)
 
-Targets Quanta EC models with the `ACTP` lock (`EC RAM 0x6D <- 0x07`).
+Targets Quanta EC models with the `ACTP` lock (`EC RAM 0x6D <- 0x07` [180 W], or `0x08` [230 W] on eligible models).
 
 - **Verified Working (Live-Tested):** `ANV15-41` (AMD), `ANV15-51` (Intel), `ANV15-52` (Intel), `ANV16-72` (Intel)
 - **Expected to Work (Statically Confirmed):** `ANV15-42` (AMD), `ANV15-A31` (AMD), `ANV16S-41` (AMD), `ANV16S-61` (AMD), `ANV17-I31` (Intel — run `-ReadOnly` first)
-*(Safety note: Only use `0x07` [180 W] or `0x08` [230 W]; `0x06` is automatically blocked.)*
+- **Model-Aware Wattage Caps:** Compact `ANV15-*` (65–75 W GPU), slim `ANV16S-41`/`ANV16S-61` (85 W GPU), and live-untested `ANV17-I31` are capped at **`0x07` (180 W)** unless `-Force` is passed. `0x08` (230 W) is allowed without `-Force` only on **`ANV16-72`** (requires a 230 W+ brick). `0x06` (100 W) and unknown codes are automatically blocked.
 
 #### Test Without Installing (Portable / No Scheduled Task)
 ```powershell
-cd "<EXTRACTED_PATH>\ACTPFix"
+cd "<REPO_PATH>\ACTPFix"
 
 # Optional: Read-only diagnostic check (recommended first on ANV17-I31)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\actpfix_pawnio.ps1 -ReadOnly
@@ -233,59 +218,38 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\actpfix_pawnio.ps1 -Re
 # Run once with default 180W profile (0x6D <- 0x07) without installing
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\actpfix_pawnio.ps1
 
-# (Optional) Test 230W profile (0x6D <- 0x08) on supported models with a 230W+ charger
+# (Optional) Test 230W profile (0x6D <- 0x08) on ANV16-72 with a 230W+ charger
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\actpfix_pawnio.ps1 -TargetValue 0x08
 ```
 *(To revert back to stock `0x02` / 135 W at any time, simply **restart Windows**.)*
 
-#### Install
-
-**Option A — Download Latest GitHub Release & Install in One Step (Recommended):**
+#### Install (Interactive Selector or Explicit Target)
 ```powershell
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$rel  = Invoke-RestMethod -Uri "https://api.github.com/repos/Faxcon/acer-nitro-power-limit-unlock/releases/latest" -Headers @{"User-Agent"="AcerNitroUnlock"} -UseBasicParsing
-$tag  = $rel.tag_name
-$url  = ($rel.assets | Where-Object { $_.name -like "*.zip" } | Select-Object -First 1).browser_download_url
-if (-not $url) { $url = "https://github.com/Faxcon/acer-nitro-power-limit-unlock/archive/refs/tags/$tag.zip" }
-$zip  = "$env:TEMP\acer-nitro-unlock-$tag.zip"
-$dest = "$env:TEMP\acer-nitro-unlock-$tag"
-Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
-Expand-Archive -Path $zip -DestinationPath $dest -Force
-$pkgDir = (Get-ChildItem -Path $dest -Directory -Recurse -Filter "ACTPFix" | Select-Object -First 1).FullName
-Push-Location $pkgDir
+cd "<REPO_PATH>\ACTPFix"
+
+# Interactive model-aware selector
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install_actpfix_task.ps1
-Pop-Location
-Remove-Item $zip, $dest -Recurse -Force -ErrorAction SilentlyContinue
+
+# Or non-interactive with explicit target:
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install_actpfix_task.ps1 -TargetValue 0x07
 ```
 
-**Option B — From a Manually Downloaded / Extracted Release Folder:**
-```powershell
-cd "<EXTRACTED_PATH>\ACTPFix"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install_actpfix_task.ps1
-```
-*(Optional: pass `-TargetValue 0x08` for 230 W on supported models, or `-DisableUpdateCheck` to skip background update notifications.)*
-
-#### Verify, Update & Manage
+#### Verify, Check Upstream & Manage
 ```powershell
 # Trigger task & verify log
 Start-ScheduledTask -TaskName "ACTPFix (PawnIO)"
 Get-ScheduledTask -TaskName "ACTPFix (PawnIO)" | Get-ScheduledTaskInfo
 Get-Content "$env:ProgramData\actpfix\actpfix.log" -Tail 20
 
-# Check for updates / Update to latest GitHub Release (preserves TargetValue, DelaySeconds & LpcACPIEC.bin)
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\actpfix\actpfix_updater.ps1" -Action CheckUpdate
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\actpfix\actpfix_updater.ps1" -Action Update
-
-# Disable / Enable update notifications
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\actpfix\actpfix_updater.ps1" -Action DisableUpdateCheck
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\actpfix\actpfix_updater.ps1" -Action EnableUpdateCheck
+# Read-only check for newer upstream releases (never overwrites fork)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\actpfix\actpfix_pawnio.ps1" -CheckUpstream
 
 # Disable / Enable main scheduled task
 Disable-ScheduledTask -TaskName "ACTPFix (PawnIO)"
 Enable-ScheduledTask -TaskName "ACTPFix (PawnIO)"
 ```
 
-#### Uninstall (Remove Tasks, Update Notifier & Installed Folder)
+#### Uninstall (Remove Tasks & Installed Folder)
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\actpfix\install_actpfix_task.ps1" -Uninstall
 ```
@@ -296,84 +260,67 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\actpfi
 
 Targets Compal models with the EC Flash ROM `0xFF` Charger `IIN_HOST` lock (`ANV16-42`, `ANV16-61`, `ANV17-41`, `ANV17-61`, and Intel Compal `ANV16S-71` / `ANV16-71`) by keeping `EC[0x04]` at stock `0x06` and raising TI `BQ24780S` `IIN_HOST` (`0x3F`) via EC SMBus `SMPR`.
 
-- **Verified Hardware (Live-Tested):** `ANV16-42` (`KH62H`), `ANV16S-71` (`$KH63U`)
+- **Verified Hardware (Live-Tested):** `ANV16-42` (`KH62H` — **only model live-tested at `180W` / `0x1200`**, `0.00 W` battery drain; also verified at `160W`), `ANV16S-71` (`$KH63U` — hardware/SMBus bridge verified up to `160W`/`170W`, **not** live-tested at `180W`)
 - **Expected to Work (Statically Matched):** `ANV16-42` (`KH62K`), `ANV16-61` (`KH62H` / `KH62K`), `ANV17-41` (`KH62H` / `KH62K`), `ANV17-61` (`KH62H` / `KH62K`), `ANV16-71` (`KH62T`)
-- **Power Profiles (`5 mΩ` shunt, DC @ 19.5 V):** `160W` (`0x1000` / `8192 mA` / ~160 W DC, default), `170W` (`0x1100` / `8704 mA` / ~170 W DC, optional — preserves ~10 W OCP headroom on standard 180 W bricks), and `180W` (`0x1200` / `9216 mA` / ~179.7 W DC, optional — **requires a 230 W barrel adapter**). **Requires at least a 180 W Acer barrel charger (230 W for `180W`)**—do not use with the stock 135 W charger.
+- **Power Profiles (`5 mΩ` shunt, DC @ 19.5 V — hard cap `180W`, >180 W / 230 W strictly blocked):**
+  - `150W` (`0x0F00` / `7680 mA` / ~150 W DC) — conservative, lowest VRM & adapter heat (min **180 W** brick)
+  - `160W` (`0x1000` / `8192 mA` / ~160 W DC) — balanced default (min **180 W** brick)
+  - `170W` (`0x1100` / `8704 mA` / ~170 W DC) — max safe for **180 W** bricks (~10 W OCP headroom) & recommended cap for slim **`ANV16S-71`**
+  - `180W` (`0x1200` / `9216 mA` / ~179.7 W DC) — zero-drain ceiling for heavy loads (**requires a 230 W barrel adapter**; requires `-Force` on slim `ANV16S-71`)
 
-#### Test Without Installing (Portable / No Scheduled Task)
+#### Inspect Model Recommendation & Test Without Installing
 ```powershell
-cd "<EXTRACTED_PATH>\SmbusIinFix"
+cd "<REPO_PATH>\SmbusIinFix"
 
-# 1. (Optional) Read-only variant & hardware diagnostic check
+# 1. View detected model specs, applicable fix, and safe wattage profiles (read-only, no admin required)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\smbus_iin_ctl.ps1 -Action Recommend
+
+# 2. Read-only variant & hardware diagnostic check
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\smbus_iin_ctl.ps1 -Action Diagnostic
 
-# 2. Run default 160W loop directly without installing (150 ms poll; press Ctrl+C to stop)
+# 3. Run default 160W loop directly without installing (150 ms poll; press Ctrl+C to stop)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\smbus_iin_daemon.ps1
-```
-*(Optional — test the `170W` / `0x1100` profile without installing:)*
-```powershell
-'{"Profile":"170W","TargetWord":"0x1100","PollIntervalMs":150,"StandbyIntervalMs":1500}' | Set-Content .\test_170w.json -Encoding ASCII
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\smbus_iin_daemon.ps1 -ConfigPath .\test_170w.json
 ```
 *(Press **Ctrl + C** in the loop window to stop testing; the EC automatically restores the stock 135 W `0x0CC0` limit within one EC cycle, ~4–8 seconds.)*
 
-#### Install
-
-**Option A — Download Latest GitHub Release & Install in One Step (Recommended):**
-*(Automatically fetches the latest GitHub Release, verifies laptop variant & hardware, copies files to `C:\ProgramData\SmbusIinFix`, registers `SmbusIinFix_Watchdog` + `SmbusIinFix_UpdateCheck`, and starts the `160W` daemon. Add `-Profile 170W` if you want the 170 W profile.)*
+#### Install (Interactive Model-Aware Selector or Explicit Profile)
 ```powershell
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$rel  = Invoke-RestMethod -Uri "https://api.github.com/repos/Faxcon/acer-nitro-power-limit-unlock/releases/latest" -Headers @{"User-Agent"="AcerNitroUnlock"} -UseBasicParsing
-$tag  = $rel.tag_name
-$url  = ($rel.assets | Where-Object { $_.name -like "*.zip" } | Select-Object -First 1).browser_download_url
-if (-not $url) { $url = "https://github.com/Faxcon/acer-nitro-power-limit-unlock/archive/refs/tags/$tag.zip" }
-$zip  = "$env:TEMP\acer-nitro-unlock-$tag.zip"
-$dest = "$env:TEMP\acer-nitro-unlock-$tag"
-Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
-Expand-Archive -Path $zip -DestinationPath $dest -Force
-$pkgDir = (Get-ChildItem -Path $dest -Directory -Recurse -Filter "SmbusIinFix" | Select-Object -First 1).FullName
-Push-Location $pkgDir
+cd "<REPO_PATH>\SmbusIinFix"
+
+# Interactive selector (detects your model, displays safe recommendations & warnings, lets you choose 150W-180W)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\smbus_iin_ctl.ps1 -Action Install
-Pop-Location
-Remove-Item $zip, $dest -Recurse -Force -ErrorAction SilentlyContinue
+
+# Or non-interactive with an explicit profile (e.g. 160W, 170W, or 180W with a 230W brick):
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\smbus_iin_ctl.ps1 -Action Install -Profile 180W
 ```
 
-**Option B — From This Local Folder (Required for the `180W` Profile):**
+#### Verify, Switch Profile, Check Upstream & Manage (`%ProgramData%\SmbusIinFix`)
 ```powershell
-cd "<EXTRACTED_PATH>\SmbusIinFix"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\smbus_iin_ctl.ps1 -Action Install
-```
-*(Optional: add `-Profile 170W`, `-Profile 180W` [with a 230 W adapter], or `-DisableUpdateCheck`.)*
+# Check status, active profile, model guidance, and live hardware telemetry (instant, no network hang)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action Status
+Get-Content "$env:ProgramData\SmbusIinFix\smbus_iin_daemon.log" -Tail 20
 
-#### Verify, Update & Manage (`C:\ProgramData\SmbusIinFix`)
-```powershell
-# Check status, active profile, update availability, and live hardware telemetry
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action Status
-Get-Content "C:\ProgramData\SmbusIinFix\smbus_iin_daemon.log" -Tail 20
+# Switch power profile dynamically (interactive selector if -Profile omitted; hot-reloads within ~2 seconds)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action SetProfile
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action SetProfile -Profile 180W
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action SetProfile -Profile 170W
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action SetProfile -Profile 160W
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action SetProfile -Profile 150W
 
-# Switch power profile dynamically (hot-reloads within ~2 seconds)
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action SetProfile -Profile 180W
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action SetProfile -Profile 170W
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action SetProfile -Profile 160W
+# Read-only check for newer upstream releases (never overwrites your fork)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action CheckUpstream
 
-# Check for updates / Update to latest GitHub Release (preserves config.json & LpcACPIEC.bin)
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action CheckUpdate
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action Update
-
-# Disable / Enable background Toast update notifications
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action DisableUpdateCheck
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action EnableUpdateCheck
-
-# Stop / Start loop or Disable / Re-enable auto-start task
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action Stop
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action Start
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action DisableAutoStart
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action EnableAutoStart
+# Stop / Start / Clean Restart loop or Disable / Re-enable auto-start task
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action Stop
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action Start
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action Restart
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action DisableAutoStart
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action EnableAutoStart
 ```
 
-#### Uninstall (Remove Tasks, Update Notifier & Installed Folder)
+#### Uninstall (Remove Tasks & Installed Folder)
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action Uninstall
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action Uninstall
 ```
 
 > [!TIP]
