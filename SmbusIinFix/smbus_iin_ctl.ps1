@@ -1,5 +1,5 @@
 # smbus_iin_ctl.ps1
-# Version: 0.4.2-fork (based on upstream v0.3.0)
+# Version: 0.4.3-fork (based on upstream v0.3.0)
 # Master management CLI for SmbusIinFix (%ProgramData%\SmbusIinFix)
 #
 # Actions:
@@ -50,7 +50,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$ScriptVersion         = "0.4.2-fork"
+$ScriptVersion         = "0.4.3-fork"
 $UpstreamBaseVersion   = "0.3.0"
 $UpstreamRepo          = "Faxcon/acer-nitro-power-limit-unlock"
 
@@ -424,7 +424,7 @@ function Write-ConfigFile {
 function Invoke-LivePowerMonitor {
     param([int]$IntervalMs = 1000, [int]$MaxSamples = 0)
 
-    if (-not ("CtlPowerMonitorV1" -as [type])) {
+    if (-not ("CtlPowerMonitorV2" -as [type])) {
         $monCs = @'
 using System;
 using System.Runtime.InteropServices;
@@ -437,6 +437,8 @@ public struct CtlPowerSample {
     public int DgpuUtilPct;
     public int DgpuTempC;
     public bool DgpuAwake;
+    public double CpuTempC;
+    public bool HasCpuTemp;
     public double CpuPercent;
     public bool AcOnline;
     public bool BatteryCharging;
@@ -444,6 +446,8 @@ public struct CtlPowerSample {
     public double BatteryRateWatts;
     public double DischargeWatts;
     public int BatteryPercent;
+    public uint RemainingCapacityMwh;
+    public uint MaxCapacityMwh;
     public double ChargeWatts;
     public double MeasuredWatts;
     public double EstimatedDcWatts;
@@ -451,7 +455,7 @@ public struct CtlPowerSample {
     public bool HasNvml;
 }
 
-public sealed class CtlPowerMonitorV1 : IDisposable {
+public sealed class CtlPowerMonitorV2 : IDisposable {
     [StructLayout(LayoutKind.Sequential)]
     private struct SYSTEM_BATTERY_STATE {
         [MarshalAs(UnmanagedType.I1)] public bool AcOnLine;
@@ -535,6 +539,9 @@ public sealed class CtlPowerMonitorV1 : IDisposable {
     private IntPtr _cntApu = IntPtr.Zero;
     private IntPtr _cntPkg = IntPtr.Zero;
     private IntPtr _cntTotal = IntPtr.Zero;
+    private IntPtr _cntTz01 = IntPtr.Zero;
+    private IntPtr _cntTz00 = IntPtr.Zero;
+    private IntPtr _cntThrm = IntPtr.Zero;
     private IntPtr _nvmlMod = IntPtr.Zero;
     private bool _nvmlInited = false;
     private bool _nvmlUnavailable = false;
@@ -556,7 +563,7 @@ public sealed class CtlPowerMonitorV1 : IDisposable {
     private bool _hasValidEnergyReading = false;
     private int _zeroPdhStreak = 0;
 
-    public CtlPowerMonitorV1() {
+    public CtlPowerMonitorV2() {
         InitPdh();
         FindNvidiaDevNode();
         InitNvmlIfAwake();
@@ -572,7 +579,12 @@ public sealed class CtlPowerMonitorV1 : IDisposable {
             if (PdhAddEnglishCounterW(_pdhQuery, @"\Energy Meter(Apu Power)\Power", IntPtr.Zero, out c) == 0) _cntApu = c;
             if (PdhAddEnglishCounterW(_pdhQuery, @"\Energy Meter(RAPL_Package0_PKG)\Power", IntPtr.Zero, out c) == 0) _cntPkg = c;
             if (PdhAddEnglishCounterW(_pdhQuery, @"\Energy Meter(_Total)\Power", IntPtr.Zero, out c) == 0) _cntTotal = c;
-            if (_cntApu != IntPtr.Zero || _cntPkg != IntPtr.Zero || _cntTotal != IntPtr.Zero) PdhCollectQueryData(_pdhQuery);
+            if (PdhAddEnglishCounterW(_pdhQuery, @"\Thermal Zone Information(\_TZ.TZ01)\Temperature", IntPtr.Zero, out c) == 0) _cntTz01 = c;
+            if (PdhAddEnglishCounterW(_pdhQuery, @"\Thermal Zone Information(\_TZ.TZ00)\Temperature", IntPtr.Zero, out c) == 0) _cntTz00 = c;
+            if (PdhAddEnglishCounterW(_pdhQuery, @"\Thermal Zone Information(\_TZ.THRM)\Temperature", IntPtr.Zero, out c) == 0) _cntThrm = c;
+            if (_cntApu != IntPtr.Zero || _cntPkg != IntPtr.Zero || _cntTotal != IntPtr.Zero || _cntTz01 != IntPtr.Zero || _cntTz00 != IntPtr.Zero || _cntThrm != IntPtr.Zero) {
+                PdhCollectQueryData(_pdhQuery);
+            }
         } catch { }
     }
 
@@ -654,23 +666,34 @@ public sealed class CtlPowerMonitorV1 : IDisposable {
         return Math.Max(0.0, Math.Min(100.0, (double)(dTot - dIdle) * 100.0 / (double)dTot));
     }
 
+    private double TryReadThermalC(IntPtr cnt) {
+        if (cnt == IntPtr.Zero) return -1.0;
+        uint t; PDH_FMT_COUNTERVALUE v;
+        if (PdhGetFormattedCounterValue(cnt, PDH_FMT_DOUBLE, out t, out v) == 0 && (v.CStatus == 0 || v.CStatus == 1)) {
+            double c = v.doubleValue - 273.15;
+            if (c > 5.0 && c < 130.0) return c;
+        }
+        return -1.0;
+    }
+
     public CtlPowerSample Sample() {
         CtlPowerSample s = new CtlPowerSample();
-        s.ApuWatts = -1.0; s.CpuPkgWatts = -1.0; s.BatteryPercent = -1;
-        bool hasAnyPdh = (_cntApu != IntPtr.Zero || _cntPkg != IntPtr.Zero || _cntTotal != IntPtr.Zero);
+        s.ApuWatts = -1.0; s.CpuPkgWatts = -1.0; s.CpuTempC = -1.0; s.BatteryPercent = -1;
+        bool hasAnyEnergy = (_cntApu != IntPtr.Zero || _cntPkg != IntPtr.Zero || _cntTotal != IntPtr.Zero);
+        bool hasAnyPdh    = hasAnyEnergy || _cntTz01 != IntPtr.Zero || _cntTz00 != IntPtr.Zero || _cntThrm != IntPtr.Zero;
         if (_pdhQuery != IntPtr.Zero && hasAnyPdh && PdhCollectQueryData(_pdhQuery) == 0) {
             uint t; PDH_FMT_COUNTERVALUE v;
             double rawApu = -1.0; double rawPkg = -1.0; double rawTot = -1.0;
-            if (_cntApu != IntPtr.Zero && PdhGetFormattedCounterValue(_cntApu, PDH_FMT_DOUBLE, out t, out v) == 0 && v.CStatus == 0) rawApu = v.doubleValue / 1000.0;
-            if (_cntPkg != IntPtr.Zero && PdhGetFormattedCounterValue(_cntPkg, PDH_FMT_DOUBLE, out t, out v) == 0 && v.CStatus == 0) rawPkg = v.doubleValue / 1000.0;
-            if (_cntTotal != IntPtr.Zero && PdhGetFormattedCounterValue(_cntTotal, PDH_FMT_DOUBLE, out t, out v) == 0 && v.CStatus == 0) rawTot = v.doubleValue / 1000.0;
+            if (_cntApu != IntPtr.Zero && PdhGetFormattedCounterValue(_cntApu, PDH_FMT_DOUBLE, out t, out v) == 0 && (v.CStatus == 0 || v.CStatus == 1)) rawApu = v.doubleValue / 1000.0;
+            if (_cntPkg != IntPtr.Zero && PdhGetFormattedCounterValue(_cntPkg, PDH_FMT_DOUBLE, out t, out v) == 0 && (v.CStatus == 0 || v.CStatus == 1)) rawPkg = v.doubleValue / 1000.0;
+            if (_cntTotal != IntPtr.Zero && PdhGetFormattedCounterValue(_cntTotal, PDH_FMT_DOUBLE, out t, out v) == 0 && (v.CStatus == 0 || v.CStatus == 1)) rawTot = v.doubleValue / 1000.0;
             if (rawApu > 0.05 || rawPkg > 0.05 || rawTot > 0.05) {
                 if (rawApu >= 0.0) _cachedApuW = rawApu;
                 if (rawPkg >= 0.0) _cachedPkgW = rawPkg;
                 if (rawTot >= 0.0) _cachedTotalW = rawTot;
                 _hasValidEnergyReading = true;
                 _zeroPdhStreak = 0;
-            } else {
+            } else if (hasAnyEnergy) {
                 _zeroPdhStreak++;
                 if (_zeroPdhStreak >= 3) {
                     if (rawApu >= 0.0) _cachedApuW = rawApu;
@@ -678,11 +701,16 @@ public sealed class CtlPowerMonitorV1 : IDisposable {
                     if (rawTot >= 0.0) _cachedTotalW = rawTot;
                 }
             }
+            double tc = TryReadThermalC(_cntTz01);
+            if (tc < 0.0) tc = TryReadThermalC(_cntTz00);
+            if (tc < 0.0) tc = TryReadThermalC(_cntThrm);
+            if (tc > 0.0) { s.CpuTempC = tc; s.HasCpuTemp = true; }
         }
-        s.HasEnergyMeter = hasAnyPdh && _hasValidEnergyReading && (_zeroPdhStreak < 20);
+        s.HasEnergyMeter = hasAnyEnergy && _hasValidEnergyReading && (_zeroPdhStreak < 20);
         s.ApuWatts = _cachedApuW;
         s.CpuPkgWatts = (_cachedPkgW >= 0.0) ? _cachedPkgW : _cachedTotalW;
-        s.SocWatts = (s.ApuWatts > 0.05) ? s.ApuWatts : ((s.CpuPkgWatts > 0.05) ? s.CpuPkgWatts : ((_cachedTotalW > 0.05) ? _cachedTotalW : 0.0));
+        double maxCpuW = Math.Max(s.ApuWatts, s.CpuPkgWatts);
+        s.SocWatts = (maxCpuW > 0.05) ? maxCpuW : ((_cachedTotalW > 0.05) ? _cachedTotalW : 0.0);
 
         int nvPs = GetNvidiaPowerState();
         if (nvPs > 1) {
@@ -713,12 +741,15 @@ public sealed class CtlPowerMonitorV1 : IDisposable {
             s.BatteryDischarging = trulyDischarging;
             s.ChargeWatts        = (trulyCharging && rateW > 0.0) ? rateW : 0.0;
             s.DischargeWatts     = (trulyDischarging && rateW < 0.0) ? Math.Abs(rateW) : 0.0;
+            s.RemainingCapacityMwh = bs.RemainingCapacity;
+            s.MaxCapacityMwh       = bs.MaxCapacity;
             if (bs.MaxCapacity > 0) s.BatteryPercent = Math.Max(0, Math.Min(100, (int)Math.Round(((double)bs.RemainingCapacity * 100.0) / (double)bs.MaxCapacity)));
         }
 
         s.CpuPercent = SampleCpuPercent();
         s.MeasuredWatts = s.SocWatts + s.DgpuWatts + s.ChargeWatts;
-        s.EstimatedDcWatts = s.MeasuredWatts + 15.0;
+        double extraLoadOverhead = (s.MeasuredWatts > 60.0) ? ((s.MeasuredWatts - 60.0) * 0.06) : 0.0;
+        s.EstimatedDcWatts = s.MeasuredWatts + 15.0 + extraLoadOverhead;
         return s;
     }
 
@@ -733,28 +764,161 @@ public sealed class CtlPowerMonitorV1 : IDisposable {
     }
 
     $vInfo = Get-AcerNitroVariantInfo
-    $cfgProfile = "160W"; $cfgMode = "Smart"; $targetWatts = 160; $wakeDc = 102.0
+    $cfgProfile = "160W"; $cfgMode = "Smart"; $targetWatts = 160; $wakeDc = 102.0; $coolSec = 5; $cfgWordHex = "0x1000"
     try {
         if (Test-Path -Path $ConfigPath -ErrorAction SilentlyContinue) {
             $c = Get-Content -Path $ConfigPath -Raw -ErrorAction Stop | ConvertFrom-Json
-            if ($c.Profile) { $cfgProfile = [string]$c.Profile }
-            if ($c.Mode)    { $cfgMode = [string]$c.Mode }
-            if ($null -ne $c.WakeDcWatts) { $wakeDc = [double]$c.WakeDcWatts }
-            if ($cfgProfile -match '^(\d+)W$')  { $targetWatts = [int]$Matches[1] }
+            if ($c.Profile)    { $cfgProfile = [string]$c.Profile }
+            if ($c.TargetWord) { $cfgWordHex = [string]$c.TargetWord }
+            if ($c.Mode)       { $cfgMode = [string]$c.Mode }
+            if ($null -ne $c.WakeDcWatts)     { $wakeDc  = [double]$c.WakeDcWatts }
+            if ($null -ne $c.IdleCooldownSec) { $coolSec = [int]$c.IdleCooldownSec }
+            if ($cfgProfile -match '^(\d+)W$') { $targetWatts = [int]$Matches[1] }
         }
     } catch { }
+    $instantDc = [Math]::Min(122.0, $wakeDc + 10.0)
+    $holdDc    = [Math]::Max(60.0,  $wakeDc - 12.0)
 
-    $mon = New-Object CtlPowerMonitorV1
+    $mon = New-Object CtlPowerMonitorV2
     $inv = [System.Globalization.CultureInfo]::InvariantCulture
-    $canClear = $false
-    try { $canClear = ($MaxSamples -eq 0) -and (-not [Console]::IsOutputRedirected) } catch { }
+    $isInteractiveUi = $false
+    try { $isInteractiveUi = ($MaxSamples -eq 0) -and (-not [Console]::IsOutputRedirected) } catch { }
+
+    function New-StatBucket { return @{ Count = 0; Min = [double]::PositiveInfinity; Max = [double]::NegativeInfinity; Sum = 0.0 } }
+    function Add-StatSample {
+        param([hashtable]$Bucket, [double]$Value)
+        $Bucket.Count++
+        if ($Value -lt $Bucket.Min) { $Bucket.Min = $Value }
+        if ($Value -gt $Bucket.Max) { $Bucket.Max = $Value }
+        $Bucket.Sum += $Value
+    }
+    function Format-StatCols {
+        param([hashtable]$Bucket, [double]$Curr, [string]$Unit, [bool]$Valid = $true)
+        if (-not $Valid -and $Bucket.Count -eq 0) {
+            return ("{0,8} {1,8} {2,8} {3,8}" -f "N/A", "N/A", "N/A", "N/A")
+        }
+        $cStr = if ($Valid) { [string]::Format($inv, "{0:F1} {1}", $Curr, $Unit) } else { "Sleep" }
+        if ($Bucket.Count -gt 0) {
+            $avg = $Bucket.Sum / $Bucket.Count
+            $minStr = [string]::Format($inv, "{0:F1} {1}", $Bucket.Min, $Unit)
+            $avgStr = [string]::Format($inv, "{0:F1} {1}", $avg, $Unit)
+            $maxStr = [string]::Format($inv, "{0:F1} {1}", $Bucket.Max, $Unit)
+        } else {
+            $minStr = "N/A"; $avgStr = "N/A"; $maxStr = "N/A"
+        }
+        return ("{0,8} {1,8} {2,8} {3,8}" -f $cStr, $minStr, $avgStr, $maxStr)
+    }
+
+    function Write-UiLine {
+        param([string]$Text, [string]$Color = "Gray", [int]$PadWidth = 82)
+        if ($isInteractiveUi) {
+            $outTxt = if ($Text.Length -gt $PadWidth) { $Text.Substring(0, $PadWidth) } elseif ($Text.Length -lt $PadWidth) { $Text.PadRight($PadWidth) } else { $Text }
+            Write-Host $outTxt -ForegroundColor $Color
+        } else {
+            Write-Output $Text
+        }
+    }
+
+    function Write-UiSegments {
+        param([object[]]$Segments, [int]$PadWidth = 82)
+        if ($isInteractiveUi) {
+            $len = 0
+            foreach ($seg in $Segments) {
+                $t = [string]$seg[0]
+                $c = [string]$seg[1]
+                if ($len + $t.Length -gt $PadWidth) {
+                    $take = [Math]::Max(0, $PadWidth - $len)
+                    if ($take -gt 0) { Write-Host $t.Substring(0, $take) -ForegroundColor $c -NoNewline; $len += $take }
+                    break
+                }
+                Write-Host $t -ForegroundColor $c -NoNewline
+                $len += $t.Length
+            }
+            if ($len -lt $PadWidth) { Write-Host (" " * ($PadWidth - $len)) } else { Write-Host "" }
+        } else {
+            $sb = New-Object System.Text.StringBuilder
+            foreach ($seg in $Segments) { [void]$sb.Append([string]$seg[0]) }
+            Write-Output $sb.ToString()
+        }
+    }
+
+    $sessionSw        = [System.Diagnostics.Stopwatch]::StartNew()
+    $stApu            = New-StatBucket
+    $stDgpu           = New-StatBucket
+    $stSilicon        = New-StatBucket
+    $stEstDc          = New-StatBucket
+    $stGpuTemp        = New-StatBucket
+    $stCpuTemp        = New-StatBucket
+    $startBattPct     = -1
+    $startRemMwh      = [uint32]0
+    $peakRemMwh       = [uint32]0
+    $maxMwhDrop       = [uint32]0
+    $everDrained      = $false
+    $maxDrainW        = 0.0
+    $maxChargeW       = 0.0
+    $drainEventTicks  = 0
+    $drainTotalSec    = 0.0
+    $peakDrainContext = ""
+    $prevSiliconW     = -1.0
+    $prevChargeW      = -1.0
+    $resetNoticeUntil = -1L
+    $prevWinWidth     = -1
+    $cursorHidden     = $false
 
     try {
-        Start-Sleep -Milliseconds 250
+        if ($isInteractiveUi) {
+            try { [Console]::CursorVisible = $false; $cursorHidden = $true } catch { }
+            Clear-Host
+        }
+        Start-Sleep -Milliseconds 350
         $iter = 0
-        while ($true) {
+        $exitRequested = $false
+
+        while (-not $exitRequested) {
+            $tickSw = [System.Diagnostics.Stopwatch]::StartNew()
             $iter++
             $s = $mon.Sample()
+
+            # Guard against 1-3s stale ACPI _BST ChargeWatts during sudden GPU/CPU jumps (e.g. exiting loading screen):
+            # TI BQ24780S DPM throttles charge current in microseconds, while Windows Battery Rate lags 1-3 seconds.
+            $siliconW = $s.SocWatts + $s.DgpuWatts
+            $effChargeW = $s.ChargeWatts
+            $chargeStale = $false
+            if ($prevSiliconW -ge 0.0 -and $s.ChargeWatts -gt 5.0 -and ([Math]::Abs($s.ChargeWatts - $prevChargeW) -lt 0.05) -and (($siliconW - $prevSiliconW) -ge 20.0)) {
+                $chargeStale = $true
+            }
+            # Physically clamp stale/transient charge contribution to real headroom under active profile cap (accounting for 1.06x load factor)
+            $silOverhead = 15.0 + $(if ($siliconW -gt 60.0) { ($siliconW - 60.0) * 0.06 } else { 0.0 })
+            $silDcOnly   = $siliconW + $silOverhead
+            if ($effChargeW -gt 0.5 -and (-not $s.BatteryDischarging)) {
+                $headroomW = [Math]::Max(0.0, (([double]$targetWatts) - $silDcOnly) / 1.06)
+                if ($chargeStale -or ($effChargeW -gt ($headroomW + 1.0))) {
+                    $effChargeW = [Math]::Min($effChargeW, $headroomW)
+                }
+            }
+            $prevSiliconW = $siliconW
+            $prevChargeW  = $s.ChargeWatts
+
+            $cleanMeasW = $siliconW + $effChargeW
+            $cleanOver  = 15.0 + $(if ($cleanMeasW -gt 60.0) { ($cleanMeasW - 60.0) * 0.06 } else { 0.0 })
+            $cleanEstDc = $cleanMeasW + $cleanOver
+
+            if ($startBattPct -lt 0 -and $s.BatteryPercent -ge 0) { $startBattPct = $s.BatteryPercent }
+            if ($startRemMwh -eq 0 -and $s.RemainingCapacityMwh -gt 0) {
+                $startRemMwh = $s.RemainingCapacityMwh
+                $peakRemMwh  = $s.RemainingCapacityMwh
+            }
+            if ($s.RemainingCapacityMwh -gt $peakRemMwh) { $peakRemMwh = $s.RemainingCapacityMwh }
+            $curMwhDrop = if ($peakRemMwh -gt $s.RemainingCapacityMwh -and $s.RemainingCapacityMwh -gt 0) { [uint32]($peakRemMwh - $s.RemainingCapacityMwh) } else { [uint32]0 }
+            if ($curMwhDrop -gt $maxMwhDrop) { $maxMwhDrop = $curMwhDrop }
+            if ($s.HasEnergyMeter -or $s.SocWatts -gt 0.05) { Add-StatSample -Bucket $stApu -Value $s.SocWatts }
+            if ($s.HasNvml -or (-not $s.DgpuAwake))         { Add-StatSample -Bucket $stDgpu -Value $s.DgpuWatts }
+            Add-StatSample -Bucket $stSilicon -Value $siliconW
+            Add-StatSample -Bucket $stEstDc   -Value $cleanEstDc
+            if ($s.HasNvml -and $s.DgpuAwake -and $s.DgpuTempC -gt 0) { Add-StatSample -Bucket $stGpuTemp -Value ([double]$s.DgpuTempC) }
+            if ($s.HasCpuTemp -and $s.CpuTempC -gt 0.0)               { Add-StatSample -Bucket $stCpuTemp -Value $s.CpuTempC }
+
+            # Query Daemon running status & live daemon_state.json
             $daemonTxt = "STOPPED"
             $daemonRunning = $false
             try {
@@ -778,87 +942,261 @@ public sealed class CtlPowerMonitorV1 : IDisposable {
                 }
             } catch { }
 
-            # Read exact live daemon state when available (world-readable daemon_state.json)
             $liveStateObj = $null
             if ($daemonRunning) {
                 try {
                     if (Test-Path -Path $StateFile -ErrorAction SilentlyContinue) {
                         $liveStateObj = Get-Content -Path $StateFile -Raw -ErrorAction Stop | ConvertFrom-Json
+                        if ($liveStateObj.Profile -and ([string]$liveStateObj.Profile -ne $cfgProfile)) {
+                            $cfgProfile = [string]$liveStateObj.Profile
+                            if ($ProfileMap.ContainsKey($cfgProfile)) { $cfgWordHex = $ProfileMap[$cfgProfile].WordHex }
+                            if ($cfgProfile -match '^(\d+)W$') { $targetWatts = [int]$Matches[1] }
+                        }
+                        if ($liveStateObj.Mode -and ([string]$liveStateObj.Mode -ne $cfgMode)) {
+                            $cfgMode = [string]$liveStateObj.Mode
+                        }
                     }
                 } catch { }
             }
 
-            $effDcNow = if ($s.HasEnergyMeter) { $s.EstimatedDcWatts } else { ($s.CpuPercent * 0.80) + $s.DgpuWatts + $s.ChargeWatts + 15.0 }
+            $effDcNow = if ($s.HasEnergyMeter) { $cleanEstDc } else { ($s.CpuPercent * 0.80) + $s.DgpuWatts + $effChargeW + 15.0 }
             $needsBoost = ($s.BatteryDischarging -or ($s.DischargeWatts -ge 0.15) -or ($effDcNow -ge $wakeDc))
+
+            $engineStateShort = "UNKNOWN"
+            $engineColor = "Gray"
+            $engineLine1 = ""
+            $engineLine2 = ""
             if ($null -ne $liveStateObj -and $liveStateObj.State) {
+                $engineStateShort = ([string]$liveStateObj.State).ToUpperInvariant()
                 $pioStr = if ($liveStateObj.PawnIoOpen) { "PawnIO OPEN" } else { "PawnIO CLOSED" }
-                $pqStr  = if ($liveStateObj.State -eq "Active" -and $liveStateObj.PhaseQuietMs -gt 0) { " | PhaseQuiet=$($liveStateObj.PhaseQuietMs)ms" } else { "" }
-                $engineState = "{0} ({1} | {2}{3} | Wakes:{4} Reapplies:{5} ShieldPauses:{6})" -f $liveStateObj.State.ToUpperInvariant(), $liveStateObj.Detail, $pioStr, $pqStr, $liveStateObj.SmartWakes, $liveStateObj.Reapplies, $liveStateObj.ShieldPauses
+                $pqStr  = if ($liveStateObj.State -eq "Active" -and $liveStateObj.PhaseQuietMs -gt 0) { " | PhaseQuiet: $($liveStateObj.PhaseQuietMs)ms" } else { "" }
+                $engineLine1 = "{0} ({1} | {2}{3})" -f $engineStateShort, $liveStateObj.Detail, $pioStr, $pqStr
+                $engineLine2 = "Counters -> Wakes: {0} | Reapplies: {1} | Shield Pauses: {2}" -f $liveStateObj.SmartWakes, $liveStateObj.Reapplies, $liveStateObj.ShieldPauses
+                switch ($engineStateShort) {
+                    "ECOSTANDBY"  { $engineColor = "Green" }
+                    "ACTIVE"      { $engineColor = "Yellow" }
+                    "EVENTPAUSED" { $engineColor = "Magenta" }
+                    "STANDBY"     { $engineColor = "DarkYellow" }
+                    default       { $engineColor = "White" }
+                }
             } else {
-                $engineState = if (-not $s.AcOnline) {
-                    "STANDBY (On Battery - 0 EC traffic)"
+                if (-not $s.AcOnline) {
+                    $engineStateShort = "STANDBY"; $engineColor = "DarkYellow"
+                    $engineLine1 = "STANDBY (On Battery | PawnIO CLOSED)"
                 } elseif ($cfgMode -eq "AlwaysOn") {
-                    "ACTIVE (AlwaysOn -> $cfgProfile)"
+                    $engineStateShort = "ACTIVE"; $engineColor = "Yellow"
+                    $engineLine1 = "ACTIVE (AlwaysOn -> Enforcing $cfgProfile)"
                 } elseif ($needsBoost) {
-                    "ACTIVE (Smart Load Wake -> Enforcing $cfgProfile)"
+                    $engineStateShort = "ACTIVE"; $engineColor = "Yellow"
+                    $engineLine1 = "ACTIVE (Smart Wake -> Enforcing $cfgProfile)"
                 } else {
-                    "ECO STANDBY (Smart Idle -> 0 EC/PawnIO traffic)"
+                    $engineStateShort = "ECOSTANDBY"; $engineColor = "Green"
+                    $engineLine1 = "ECO STANDBY (Idle / Light Load | PawnIO CLOSED)"
+                }
+                $engineLine2 = "Counters -> (start daemon to view live counters)"
+            }
+
+            # Track battery drain & charge records (uses BOTH live Rate AND real RemainingCapacity mWh drops
+            # so Acer ACPI _BST sign quirks or 15s OS rate caching can NEVER hide real battery drain!)
+            if ($effChargeW -gt $maxChargeW) { $maxChargeW = $effChargeW }
+            if ($s.BatteryDischarging -or $s.DischargeWatts -ge 0.05) {
+                $everDrained = $true
+                $drainEventTicks++
+                $drainTotalSec += ($IntervalMs / 1000.0)
+                if ($s.DischargeWatts -ge $maxDrainW) {
+                    $maxDrainW = $s.DischargeWatts
+                    $peakDrainContext = [string]::Format($inv, "@ {0:F1}W DC ({1})", $cleanEstDc, $engineStateShort)
                 }
             }
+            $mwhDrained = ($maxMwhDrop -ge 80) -or ($startBattPct -ge 0 -and $s.BatteryPercent -ge 0 -and $s.BatteryPercent -lt $startBattPct)
+            if ($mwhDrained) { $everDrained = $true }
 
-            $battLabel = if ($s.BatteryDischarging -or $s.DischargeWatts -ge 0.05) {
-                [string]::Format($inv, "-{0:F2} W  [DRAINING!]", $s.DischargeWatts)
+            # Format session uptime (window session timer, NOT PC wall clock)
+            $el = $sessionSw.Elapsed
+            $sessionStr = "{0:00}:{1:00}:{2:00}" -f [int][Math]::Floor($el.TotalHours), $el.Minutes, $el.Seconds
+
+            # Dynamic colors (judge overload on real system load without battery charge, or true >cap drain)
+            $dcColor = if ($silDcOnly -ge ($targetWatts - 5) -or $s.BatteryDischarging) { "Red" } elseif ($cleanEstDc -ge 127.0) { "Yellow" } elseif ($cleanEstDc -ge $wakeDc) { "Cyan" } else { "Green" }
+            $gpuTempColor = if (-not $s.DgpuAwake -or $s.DgpuTempC -le 0) { "DarkGray" } elseif ($s.DgpuTempC -ge 85) { "Red" } elseif ($s.DgpuTempC -ge 72) { "Yellow" } else { "Green" }
+            $cpuTempColor = if (-not $s.HasCpuTemp) { "DarkGray" } elseif ($s.CpuTempC -ge 90.0) { "Red" } elseif ($s.CpuTempC -ge 78.0) { "Yellow" } else { "Green" }
+
+            $barMax = [Math]::Max(180.0, [double]$targetWatts)
+            $barLen = 36
+            $fill = [int][Math]::Round(([Math]::Min($cleanEstDc, $barMax) / $barMax) * $barLen)
+            $barFill = "#" * $fill
+            $barRest = "-" * ($barLen - $fill)
+
+            $apuSub  = if ($s.CpuPkgWatts -ge 0) { [string]::Format($inv, "(Pkg {0:F1}W | Load {1,4:F1}%)", $s.CpuPkgWatts, $s.CpuPercent) } else { [string]::Format($inv, "(CPU Load {0,4:F1}%)", $s.CpuPercent) }
+            $dgpuSub = if ($s.HasNvml -and $s.DgpuAwake) { [string]::Format($inv, "(Load {0,3}% | State D0)", $s.DgpuUtilPct) } elseif (-not $s.DgpuAwake) { "(Optimus D3 Sleep)" } else { "(NVML N/A)" }
+
+            $battStateColor = "Green"
+            $battRateTxt = "0.00W [Idle/Full]"
+            if ($s.BatteryDischarging -or $s.DischargeWatts -ge 0.05) {
+                $battStateColor = "Red"
+                $battRateTxt = [string]::Format($inv, "-{0:F2}W [DRAINING!]", $s.DischargeWatts)
             } elseif ($s.BatteryCharging -or $s.ChargeWatts -ge 0.05) {
-                [string]::Format($inv, "+{0:F2} W  [Charging] | Drain: 0.00 W", $s.ChargeWatts)
-            } else {
-                "0.00 W  [Idle/Full] | Drain: 0.00 W"
+                $battStateColor = "Cyan"
+                $battRateTxt = [string]::Format($inv, "+{0:F2}W [Charging]", $s.ChargeWatts)
             }
-            $battPctStr = if ($s.BatteryPercent -ge 0) { "$($s.BatteryPercent)%" } else { "N/A" }
+            $battPctNow = if ($s.BatteryPercent -ge 0) { "$($s.BatteryPercent)%" } else { "N/A" }
+            $battWhTxt = if ($s.MaxCapacityMwh -gt 0 -and $s.RemainingCapacityMwh -gt 0) {
+                [string]::Format($inv, "{0:F1}/{1:F1}Wh", ($s.RemainingCapacityMwh / 1000.0), ($s.MaxCapacityMwh / 1000.0))
+            } else { "" }
+            $battDeltaTxt = if ($startBattPct -ge 0 -and $s.BatteryPercent -ge 0) {
+                $dPct = $s.BatteryPercent - $startBattPct
+                $sign = if ($dPct -gt 0) { "+" } else { "" }
+                if ($battWhTxt) { "$battWhTxt, ${sign}${dPct}%" } else { "Start:$startBattPct%, ${sign}${dPct}%" }
+            } else { "N/A" }
             $acStr = if ($s.AcOnline) { "AC Online" } else { "Battery" }
 
-            $apuStr = if ($s.ApuWatts -ge 0) {
-                [string]::Format($inv, "{0,6:F2} W  (CPU Pkg: {1:F2} W | CPU Load: {2,4:F1}%)", $s.ApuWatts, $(if ($s.CpuPkgWatts -ge 0) { $s.CpuPkgWatts } else { 0.0 }), $s.CpuPercent)
-            } elseif ($s.CpuPkgWatts -ge 0) {
-                [string]::Format($inv, "{0,6:F2} W  (CPU Load: {1,4:F1}%)", $s.CpuPkgWatts, $s.CpuPercent)
-            } else {
-                [string]::Format($inv, "   N/A   (CPU Load: {0,4:F1}%)", $s.CpuPercent)
+            # Flicker-free cursor reposition (adapts to wide or narrow terminals without clipping!)
+            $padW = 92
+            if ($isInteractiveUi) {
+                try {
+                    $curW = [Console]::WindowWidth
+                    if ($curW -gt 40) { $padW = [Math]::Min(116, $curW - 1) }
+                    if ($prevWinWidth -gt 0 -and $curW -ne $prevWinWidth) { Clear-Host }
+                    $prevWinWidth = $curW
+                    [Console]::SetCursorPosition(0, 0)
+                } catch { Clear-Host }
             }
 
-            $dgpuStr = if ($s.HasNvml -and $s.DgpuAwake) {
-                [string]::Format($inv, "{0,6:F2} W  (Load: {1,3}% | Temp: {2,2} C | State: D0)", $s.DgpuWatts, $s.DgpuUtilPct, $s.DgpuTempC)
-            } elseif (-not $s.DgpuAwake) {
-                "  0.00 W  (Optimus D3 Sleep - not woken)"
+            $ruleW = [Math]::Min(82, $padW)
+            $subRuleW = [Math]::Max(40, $ruleW - 2)
+            $colHdr = "{0,8} {1,8} {2,8} {3,8}" -f "CURR", "MIN", "AVG", "MAX"
+
+            Write-UiLine ("=" * $ruleW) "DarkCyan" $padW
+            Write-UiSegments @(@("  SmbusIinFix v$ScriptVersion", "Cyan"), @("  |  ", "DarkGray"), @("Real-Time Power & Session Monitor", "White")) $padW
+            Write-UiLine ("=" * $ruleW) "DarkCyan" $padW
+
+            $varTag = if ($vInfo.Variant) { $vInfo.Variant } else { "UNKNOWN" }
+            Write-UiSegments @(
+                @("  Model   : ", "DarkGray"), @(("{0,-32}" -f "$($vInfo.Model) ($varTag)"), "White"),
+                @("Session : ", "DarkGray"), @("$sessionStr", "Cyan")
+            ) $padW
+            Write-UiSegments @(
+                @("  Daemon  : ", "DarkGray"), @(("{0,-32}" -f $daemonTxt), $(if ($daemonRunning) { "Green" } else { "Red" })),
+                @("Profile : ", "DarkGray"), @("$cfgProfile ", "Yellow"), @("($cfgMode)", "White")
+            ) $padW
+            Write-UiSegments @(@("  Engine  : ", "DarkGray"), @($engineLine1, $engineColor)) $padW
+            Write-UiSegments @(@("            ", "DarkGray"), @($engineLine2, "DarkGray")) $padW
+            Write-UiLine "" "Gray" $padW
+
+            Write-UiSegments @(@("  POWER MEASUREMENTS", "Cyan"), @(("{0,22}" -f ""), "Gray"), @($colHdr, "DarkCyan")) $padW
+            Write-UiLine ("  " + ("-" * $subRuleW)) "DarkGray" $padW
+
+            $apuCols  = (Format-StatCols -Bucket $stApu     -Curr $s.SocWatts   -Unit "W" -Valid ($s.HasEnergyMeter -or $s.SocWatts -gt 0.05))
+            $dgpuCols = (Format-StatCols -Bucket $stDgpu    -Curr $s.DgpuWatts  -Unit "W" -Valid ($s.HasNvml -or (-not $s.DgpuAwake)))
+            $silCols  = (Format-StatCols -Bucket $stSilicon -Curr $siliconW     -Unit "W" -Valid $true)
+            $dcCols   = (Format-StatCols -Bucket $stEstDc   -Curr $cleanEstDc   -Unit "W" -Valid $true)
+
+            Write-UiSegments @(@("  APU / CPU     ", "White"), @(("{0,-26}" -f $apuSub), "DarkGray"), @($apuCols, "White")) $padW
+            Write-UiSegments @(@("  NVIDIA dGPU   ", "White"), @(("{0,-26}" -f $dgpuSub), "DarkGray"), @($dgpuCols, $(if ($s.DgpuWatts -ge 55.0) { "Yellow" } else { "White" }))) $padW
+            Write-UiSegments @(@("  Silicon Total ", "Gray"),  @(("{0,-26}" -f "(APU + dGPU, live)"), "DarkGray"), @($silCols, "Gray")) $padW
+            Write-UiSegments @(@("  Est. Total DC ", "Cyan"),  @(("{0,-26}" -f ([string]::Format($inv, "(Sys {0:F0}W + Chg {1:F0}W)", $silDcOnly, $effChargeW))), "DarkGray"), @($dcCols, $dcColor)) $padW
+            Write-UiSegments @(
+                @("  Load Bar      [", "DarkGray"), @($barFill, $dcColor), @($barRest, "DarkGray"), @("] ", "DarkGray"),
+                @([string]::Format($inv, "{0,5:F1} / {1:F0} W", $cleanEstDc, $barMax), $dcColor)
+            ) $padW
+            Write-UiLine "" "Gray" $padW
+
+            Write-UiSegments @(@("  TEMPERATURES", "Cyan"), @(("{0,28}" -f ""), "Gray"), @($colHdr, "DarkCyan")) $padW
+            Write-UiLine ("  " + ("-" * $subRuleW)) "DarkGray" $padW
+
+            $gpuTempCols = Format-StatCols -Bucket $stGpuTemp -Curr ([double]$s.DgpuTempC) -Unit "C" -Valid ($s.HasNvml -and $s.DgpuAwake -and $s.DgpuTempC -gt 0)
+            $cpuTempCols = Format-StatCols -Bucket $stCpuTemp -Curr $s.CpuTempC            -Unit "C" -Valid ($s.HasCpuTemp -and $s.CpuTempC -gt 0)
+            Write-UiSegments @(@("  NVIDIA dGPU   ", "White"), @(("{0,-26}" -f "(NVML Core Sensor)"), "DarkGray"), @($gpuTempCols, $gpuTempColor)) $padW
+            Write-UiSegments @(@("  CPU / ACPI    ", "White"), @(("{0,-26}" -f "(Thermal Zone \_TZ.TZ01)"), "DarkGray"), @($cpuTempCols, $cpuTempColor)) $padW
+            Write-UiLine "" "Gray" $padW
+
+            Write-UiLine "  BATTERY & DRAIN GUARD" "Cyan" $padW
+            Write-UiLine ("  " + ("-" * $subRuleW)) "DarkGray" $padW
+            Write-UiSegments @(
+                @("  Live Battery  : ", "DarkGray"), @($battRateTxt, $battStateColor),
+                @(" | ", "DarkGray"), @($acStr, $(if ($s.AcOnline) { "Green" } else { "Yellow" })),
+                @(" | ", "DarkGray"), @($battPctNow, "White"), @(" ($battDeltaTxt)", "DarkGray")
+            ) $padW
+            if ($everDrained) {
+                if ($maxDrainW -ge 0.05) {
+                    $drainTxt = [string]::Format($inv, "YES! Peak -{0:F2}W | -{1:F2}Wh | {2} ticks | {3}", $maxDrainW, ($maxMwhDrop / 1000.0), $drainEventTicks, $peakDrainContext)
+                } elseif ($maxMwhDrop -gt 0) {
+                    $elHrs = [Math]::Max(0.001, $sessionSw.Elapsed.TotalHours)
+                    $avgMwhW = ($maxMwhDrop / 1000.0) / $elHrs
+                    $drainTxt = [string]::Format($inv, "YES! Lost -{0} mWh (-{1:F2}Wh, ~{2:F1}W avg; OS rate lagged)", $maxMwhDrop, ($maxMwhDrop / 1000.0), $avgMwhW)
+                } else {
+                    $drainTxt = [string]::Format($inv, "YES! Battery % dropped ({0}% -> {1}%; OS rate lagged)", $startBattPct, $s.BatteryPercent)
+                }
+                Write-UiSegments @(@("  Ever Drained? : ", "DarkGray"), @($drainTxt, "Red")) $padW
             } else {
-                "   N/A   (NVML unavailable)"
+                $noDrainTxt = [string]::Format($inv, "NO (0 mWh lost | 0.00W peak drain | Max Chg: +{0:F1}W)", $maxChargeW)
+                Write-UiSegments @(@("  Ever Drained? : ", "DarkGray"), @($noDrainTxt, "Green")) $padW
             }
+            Write-UiLine "" "Gray" $padW
 
-            # 30-char ASCII load bar scaled to max(180, targetWatts)
-            $barMax = [Math]::Max(180.0, [double]$targetWatts)
-            $barLen = 30
-            $fill = [int][Math]::Round(([Math]::Min($s.EstimatedDcWatts, $barMax) / $barMax) * $barLen)
-            $bar = ("#" * $fill) + ("-" * ($barLen - $fill))
+            Write-UiLine "  LEGEND / STATIC REFERENCE" "DarkCyan" $padW
+            Write-UiLine ("  " + ("-" * $subRuleW)) "DarkGray" $padW
+            Write-UiLine ([string]::Format($inv, "  Limits  : Cap {0} ({1}) | Wake >={2:F0}W (Inst >={3:F0}W) | Hold >={4:F0}W ({5}s)", $cfgProfile, $cfgWordHex, $wakeDc, $instantDc, $holdDc, $coolSec)) "DarkGray" $padW
+            Write-UiLine "  Power   : Stock EC ~127W | Est. DC = Silicon + Chg + 15W + 6% load (>60W)" "DarkGray" $padW
+            Write-UiLine "  Monitor : Passive window (0 EC calls); only daemon uses EC while ACTIVE." "DarkGray" $padW
+            Write-UiLine ("=" * $ruleW) "DarkCyan" $padW
 
-            if ($canClear) { Clear-Host }
-            Write-Output ("=== SmbusIinFix v{0} - Real-Time Power Monitor (Zero-EC / Zero-PawnIO) ===" -f $ScriptVersion)
-            Write-Output ("Time         : {0}  |  Model: {1} ({2})" -f (Get-Date).ToString("HH:mm:ss"), $vInfo.Model, $(if ($vInfo.Variant) { $vInfo.Variant } else { "UNKNOWN" }))
-            Write-Output ("Daemon       : {0}  |  Profile: {1}  |  Mode: {2}" -f $daemonTxt, $cfgProfile, $cfgMode)
-            Write-Output ("Smart State  : {0}" -f $engineState)
-            Write-Output "--------------------------------------------------------------------------"
-            Write-Output ("APU / CPU    : {0}" -f $apuStr)
-            Write-Output ("NVIDIA dGPU  : {0}" -f $dgpuStr)
-            Write-Output ("Battery      : {0}  ({1}, {2})" -f $battLabel, $acStr, $battPctStr)
-            Write-Output "--------------------------------------------------------------------------"
-            Write-Output ([string]::Format($inv, "Measured Sum : {0,6:F2} W  (APU/CPU + dGPU + Battery Charge)", $s.MeasuredWatts))
-            Write-Output ([string]::Format($inv, "Est. Total DC: {0,6:F1} W  (Measured + ~15 W display/RAM/SSD/fans)", $s.EstimatedDcWatts))
-            Write-Output ([string]::Format($inv, "Load Bar     : [{0}] {1:F0} / {2:F0} W  (Smart Wake: {3:F0} W | Stock Cap: ~127 W)", $bar, $s.EstimatedDcWatts, $barMax, $wakeDc))
-            if ($MaxSamples -eq 0) {
-                Write-Output "Press Ctrl+C to exit. (Refreshing every ${IntervalMs} ms - 0 EC / 0 PawnIO calls)"
+            if ($isInteractiveUi) {
+                $resetFlash = if ($resetNoticeUntil -gt $sessionSw.ElapsedMilliseconds) { "  [Stats reset!]" } else { "" }
+                Write-UiSegments @(
+                    @("  Controls: ", "DarkGray"), @("[R]", "Cyan"), @(" Reset Stats  |  ", "Gray"),
+                    @("[Q]", "Cyan"), @("/", "DarkGray"), @("[Ctrl+C]", "Cyan"), @(" Exit  |  ", "Gray"),
+                    @("Refresh: ${IntervalMs}ms", "DarkGray"), @($resetFlash, "Green")
+                ) $padW
             }
 
             if ($MaxSamples -gt 0 -and $iter -ge $MaxSamples) { break }
-            Start-Sleep -Milliseconds $IntervalMs
+
+            # Responsive wait loop (50 ms slices, compensating render time so 1 sample ~= exact RefreshMs)
+            $didReset = $false
+            while ($tickSw.ElapsedMilliseconds -lt $IntervalMs) {
+                if ($isInteractiveUi) {
+                    try {
+                        while ([Console]::KeyAvailable) {
+                            $k = [Console]::ReadKey($true)
+                            if ($k.Key -eq [ConsoleKey]::R) {
+                                $stApu     = New-StatBucket
+                                $stDgpu    = New-StatBucket
+                                $stSilicon = New-StatBucket
+                                $stEstDc   = New-StatBucket
+                                $stGpuTemp = New-StatBucket
+                                $stCpuTemp = New-StatBucket
+                                $startBattPct     = $s.BatteryPercent
+                                $startRemMwh      = $s.RemainingCapacityMwh
+                                $peakRemMwh       = $s.RemainingCapacityMwh
+                                $maxMwhDrop       = [uint32]0
+                                $everDrained      = $false
+                                $maxDrainW        = 0.0
+                                $maxChargeW       = 0.0
+                                $drainEventTicks  = 0
+                                $drainTotalSec    = 0.0
+                                $peakDrainContext = ""
+                                $prevSiliconW     = -1.0
+                                $prevChargeW      = -1.0
+                                $sessionSw.Restart()
+                                $resetNoticeUntil = $sessionSw.ElapsedMilliseconds + 2200L
+                                $didReset = $true
+                                Clear-Host
+                                break
+                            } elseif ($k.Key -eq [ConsoleKey]::Q -or $k.Key -eq [ConsoleKey]::Escape) {
+                                $exitRequested = $true
+                                break
+                            }
+                        }
+                    } catch { }
+                    if ($exitRequested -or $didReset) { break }
+                }
+                $remMs = $IntervalMs - [int]$tickSw.ElapsedMilliseconds
+                if ($remMs -le 0) { break }
+                Start-Sleep -Milliseconds ([Math]::Min(50, $remMs))
+            }
         }
     } finally {
+        if ($cursorHidden) { try { [Console]::CursorVisible = $true } catch { } }
         $mon.Dispose()
     }
 }
@@ -979,6 +1317,7 @@ function Stop-DaemonCleanly {
     }
 
     if (Test-Path $PidFile)      { Remove-Item -Path $PidFile -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $StateFile)    { Remove-Item -Path $StateFile -Force -ErrorAction SilentlyContinue }
     if (Test-Path $StopFlagFile) { Remove-Item -Path $StopFlagFile -Force -ErrorAction SilentlyContinue }
 }
 
@@ -1336,6 +1675,7 @@ switch ($Action) {
         if (-not (Test-Path $ConfigPath)) { throw "SmbusIinFix is not installed in $InstallDir." }
         $existingCfg = Get-Content -Path $ConfigPath -Raw | ConvertFrom-Json
         $prof     = if ($existingCfg.Profile -and ($existingCfg.Profile -in $ProfileOrder)) { [string]$existingCfg.Profile } else { "160W" }
+        $targetMode = if ($PSBoundParameters.ContainsKey("Mode")) { $Mode } elseif ($existingCfg.Mode -and ($existingCfg.Mode -in @("Smart", "AlwaysOn"))) { [string]$existingCfg.Mode } else { "Smart" }
         $poll     = if ($existingCfg.PollIntervalMs) { [int]$existingCfg.PollIntervalMs } else { 150 }
         $standby  = if ($existingCfg.StandbyIntervalMs) { [int]$existingCfg.StandbyIntervalMs } else { 1500 }
         $wakeDc   = if ($null -ne $existingCfg.WakeDcWatts) { [double]$existingCfg.WakeDcWatts } else { 102.0 }
@@ -1345,9 +1685,9 @@ switch ($Action) {
         $allowU   = if ($null -ne $existingCfg.AllowUnsupportedModel) { [bool]$existingCfg.AllowUnsupportedModel } else { $false }
         $allowH   = if ($null -ne $existingCfg.AllowHighPowerOverride) { [bool]$existingCfg.AllowHighPowerOverride } else { $false }
 
-        Write-ConfigFile -Prof $prof -PollMs $poll -StandbyMs $standby -RunMode $Mode -WakeDcW $wakeDc -IdleCooldown $coolSec -PhaseLock $pLock -EventShield $eShield -AllowUnsupported:$allowU -AllowHighPower:$allowH
-        if ($Mode -eq "Smart") {
-            Write-Output ("Mode set to SMART (Cooldown={0}s, EventShield={1}): 0 EC/PawnIO traffic at idle/browser, instant <25ms wake under load (0.00 W drain), Phase-Locked EC engine when active." -f $coolSec, $eShield)
+        Write-ConfigFile -Prof $prof -PollMs $poll -StandbyMs $standby -RunMode $targetMode -WakeDcW $wakeDc -IdleCooldown $coolSec -PhaseLock $pLock -EventShield $eShield -AllowUnsupported:$allowU -AllowHighPower:$allowH
+        if ($targetMode -eq "Smart") {
+            Write-Output ("Mode set to SMART (Cooldown={0}s, EventShield={1}): 0 EC/PawnIO traffic at idle/browser, instant wake under load (0.00 W drain), Phase-Locked EC engine when active." -f $coolSec, $eShield)
         } else {
             Write-Output ("Mode set to ALWAYSON (EventShield={0}): Continuous enforcement on barrel AC (with Phase-Locked EC engine + OS Event Shield)." -f $eShield)
         }
@@ -1389,11 +1729,13 @@ switch ($Action) {
             $cWakeDc = if ($null -ne $c.WakeDcWatts) { [double]$c.WakeDcWatts } else { 102.0 }
             Write-Output ("Config      : Profile={0}, Target={1} ({2} mA effective), Mode={3}, WakeDC={4:F0}W, Cooldown={5}s, PhaseLock={6}, EventShield={7}, Poll={8}ms" -f $c.Profile, $c.TargetWord, $c.EffectiveCurrentMa, $cMode, $cWakeDc, $cCool, $cPl, $cShield, $c.PollIntervalMs)
         }
-        if (Test-Path $StateFile) {
+        if ($procs.Count -gt 0 -and (Test-Path $StateFile)) {
             try {
                 $stObj = Get-Content -Path $StateFile -Raw | ConvertFrom-Json
                 Write-Output ("Live Engine : State={0} ({1}), PawnIO={2}, PhaseQuiet={3}ms, Wakes={4}, Reapplies={5}, ShieldPauses={6}" -f $stObj.State, $stObj.Detail, $(if ($stObj.PawnIoOpen) { "OPEN" } else { "CLOSED" }), $stObj.PhaseQuietMs, $stObj.SmartWakes, $stObj.Reapplies, $stObj.ShieldPauses)
             } catch { }
+        } elseif ($procs.Count -eq 0 -and (Test-Path $StateFile)) {
+            Remove-Item -Path $StateFile -Force -ErrorAction SilentlyContinue
         }
         if (Test-Path $DaemonScript) {
             Write-Output "--- Live Hardware Read ---"

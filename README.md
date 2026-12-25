@@ -6,32 +6,31 @@
 [![Downloads](https://img.shields.io/github/downloads/T3ll3S-05/acer-nitro-power-limit-unlock/total?style=flat-square)](https://github.com/T3ll3S-05/acer-nitro-power-limit-unlock/releases)
 [![Upstream](https://img.shields.io/badge/upstream-Faxcon%2Facer--nitro--power--limit--unlock-blue?style=flat-square)](https://github.com/Faxcon/acer-nitro-power-limit-unlock)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-green?style=flat-square)](#7-license)
-[![Buy Me a Coffee](https://img.shields.io/badge/Donate%20(Upstream)-Buy%20Me%20a%20Coffee%20%E2%98%95-FFDD00?style=flat-square&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/faxcon94)
 
 > [!NOTE]
-> **Hardened Fork (`v0.4.2-fork`, based on upstream `v0.3.0`)** — Re-engineered for **maximum stability (zero EC traffic at idle)**, **`0.00 W` battery drain**, and **model-aware hardware safety**.
+> **Hardened Fork (`v0.4.3-fork`, based on upstream `v0.3.0`)** — Re-engineered for **maximum stability (zero EC traffic at idle)**, **`0.00 W` battery drain**, and **model-aware hardware safety**.
 
-### ✨ What's New in This Fork (`v0.3.0` → `v0.4.2-fork`)
+### ✨ What's New in This Fork (`v0.3.0` → `v0.4.3-fork`)
 
 | Feature | What It Does | Impact |
 | :--- | :--- | :--- |
 | **⚡ Total-DC On-Demand Smart Mode** | Closes `PawnIO` completely whenever total estimated DC draw stays below `102 W` (`EcoStandby` — idle, desktop, browser, game installs, shader compiling, light/menu games). Watches native zero-EC Windows sensors (`Energy Meter` RAPL + D0-only `NVML` + `SystemBatteryState` + unified `CPU%*0.80` fallback when Energy Meter is unavailable) every `200 ms`. Wakes **instantly (`0 ms`)** on `>= 112 W` DC, fast upward ramp (`>= 96 W` with `+15 W` jump), or `>= 0.15 W` battery discharge — or after `400 ms` sustained `>= 102 W` DC — and closes `PawnIO` after a fast **`5 s` cooldown** (`< 90 W` DC). | **Zero EC / PawnIO traffic at idle, installs, and light games**, `0.00 W` battery drain |
 | **🛡️ OS Event Shield (`SystemEventShieldV1`)** | 7 native Windows kernel callbacks + WTS session monitoring (`<0.35 ms`, `0` EC calls). Automatically closes `PawnIO` and pauses EC writes for `1.5–5 s` during **NitroSense / Power Plan switches**, **`Win+L` Lock/Unlock**, **Fast User Switching**, **Lid Close/Open**, **Display Off/Wake**, **Energy Saver**, and **Sleep/Modern Standby**. | Prevents EC / `ACPI.sys` race collisions during OS transitions |
-| **🔒 Phase-Locked 2-Burst EC (`SmbusIinEcBridgeV7`)** | Self-calibrates the EC reset cycle (`~5.6 s` on `ANV16-42`), sleeps silently for `~4.0 s` with `0` EC calls, and uses atomic **2-burst** SMBus transactions + `WaitEcPortQuiet(40)` (`0x33` mask, no `DrainObf()`) + `BeginBurst` pre-quiet check + spin-throttled waits. | **~90% less EC/PawnIO traffic** even at 100% load (`0` `ACPI 13/15` errors) |
-| **📊 Live Power Monitor (`-Action Power`)** | Real-time CLI dashboard showing APU/CPU W, NVIDIA dGPU W/load/temp/D-state, exact Battery Drain/Charge W, Est. Total DC W, load bar, and live daemon state (`EcoStandby` / `Active` / `EventPaused`, `PawnIO OPEN/CLOSED`). | **No Admin required**, `0` EC / `0` PawnIO calls |
+| **🔒 Phase-Locked 2-Burst EC (`SmbusIinEcBridgeV7`)** | Self-calibrates the EC reset cycle (`~5.4–5.6 s` on `ANV16-42`) only after syncing to a true EC clock edge (never poisoned by wake phase), retains a 30-cycle (`~2.5 min`) minimum window capped at `3800 ms`, aborts silent sleep on `>= 50 mWh` capacity drops, and uses atomic **2-burst** SMBus transactions + `WaitEcPortQuiet(40)` (`0x33` mask, no `DrainObf()`) + `BeginBurst` pre-quiet check + spin-throttled waits. | **~90% less EC/PawnIO traffic** even at 100% load (`0` `ACPI 13/15` errors once synced) |
+| **📊 Live Power Monitor (`-Action Power`)** | Flicker-free color-coded dashboard (`<= 82` cols) with **Session Timer**, **Current / Min / Avg / Max** for APU, dGPU, **Silicon Total**, calibrated **Est. Total DC** (`Sys + Chg` breakdown with DPM stale-charge clamp), **GPU & CPU/ACPI Temps**, **True `mWh`/`Wh` Battery Drain Guard** (`Ever Drained? YES/NO` catching real capacity drops even when Windows `Rate` lags), live daemon counters/hot-reload sync, separated static legend, and **`[R]` live stats reset / `[Q]` exit**. | **No Admin required**, passive read-only window (`0` EC calls) |
 | **🧭 Model-Aware Limits & Interactive Selector** | Auto-detects your Acer Nitro variant via fast Registry SMBIOS + WMI fallback, shows per-model GPU TGP / brick guidance, and enforces hard safety ceilings across `SmbusIinFix` (**max `180W`**, >180 W blocked; slim `ANV16S-71` capped at `170W`), `ACTPFix`, and `ProjectHookFix`. | Protects 135 W-class boards & slim chassis from unsafe wattage profiles |
 | **🔧 Hardened & Fork-Safe** | Removed upstream auto-overwrite updaters (`*_updater.ps1`) and added read-only `-Action CheckUpstream`. Ported `WaitEcPortQuiet(100)` to `ACTPFix`/`ProjectHookFix`, hardened `%ProgramData%` NTFS ACLs, fixed PID-reuse/NTP/Fast-User-Switching edge cases, and added `-Action Recommend`, `-Action Restart`, and `-Action SetMode`. | Never overwritten by upstream; rock-solid boot/wake/session reliability |
 
 > **Live-Test Note:** In `SmbusIinFix`, **only `ANV16-42` (`KH62H`)** has been live-tested at **`180W` (`0x1200`)** — verified at **`175 W` sustained load with `0.00 W` battery drain** and **`0` ACPI EventID 13/15 errors**.
 
 <details>
-<summary><b>📋 Full Technical Changelog (v0.3.0 → v0.4.2-fork)</b></summary>
+<summary><b>📋 Full Technical Changelog (v0.3.0 → v0.4.3-fork)</b></summary>
 
 - **`SmbusIinFix` (`ANV16-42`, `ANV16-61`, `ANV17-41`, `ANV17-61`, `ANV16S-71`, `ANV16-71`):**
   - Added **Total-DC On-Demand Smart Mode (`Mode = "Smart"`, default)** with `EcoStandby` (`PawnIO` closed, `0` EC calls), `SystemPowerTelemetryV1` (English PDH `Energy Meter` querying `Apu Power`, `RAPL_Package0_PKG`, and `_Total` with live non-zero verification + `350 ms` cache, `DEVPKEY_Device_PowerData` D0-gated `NVML`, Acer `SYSTEM_BATTERY_STATE` sign-aware drain fix, and unified `CPU%*0.80` DC fallback when Energy Meter is unavailable), instant Tier-1 wake (`>= 112 W` DC, predictive `+15 W` ramp at `>= 96 W` DC, or `>= 0.15 W` drain), `400 ms`-debounced Tier-2 wake (`>= 102 W` DC), and `5 s` cooldown (`< 90 W` DC, configurable `-CooldownSec 3..300`).
-  - Added **`SystemEventShieldV1`** (Session-0 safe, zero-HWND): `PowerRegisterSuspendResumeNotification`, `PowerSettingRegisterNotification` (Display, PowerScheme, AC/DC, Energy Saver, Lid), `PowerRegisterForEffectivePowerModeNotifications`, `PowerGetActiveScheme`, and `WTS` Console Session / `Win+L` Lock detection.
-  - Upgraded to **`SmbusIinEcBridgeV7`**: atomic 2-burst SMBus reads/writes, `WaitEcPortQuiet(40)` (`0x33` mask), removed `DrainObf()`, `BeginBurst()` pre-quiet check, `Thread.SpinWait(64)` VM-EXIT throttling, tighter burst timeouts, `EcBusyForOsException` polite yield, and self-calibrating `PhaseLock` quiet sleep.
-  - Added **`-Action Power`** (`Watts`/`Monitor`), **`-Action SetMode`**, **`-Action Recommend`**, **`-Action Restart`**, **`-Action CheckUpstream`**, interactive profile selector (`150W` / `160W` / `170W` / `180W`, hard cap `180W` / `0x1200`), live `daemon_state.json` status, `PT20S` boot delay, early `Global\SmbusIinFix_Daemon` mutex guard, PID-reuse fix, USB-C PD low-churn Standby, cold-boot PawnIO retries, monotonic `Stopwatch` timers, and atomic `config.json` writes.
+  - Added **`SystemEventShieldV1`** (Session-0 safe, zero-HWND): `PowerRegisterSuspendResumeNotification` (with crisp `3.5 s` resume settle override), `PowerSettingRegisterNotification` (Display, PowerScheme, AC/DC, Energy Saver, Lid), `PowerRegisterForEffectivePowerModeNotifications`, `PowerGetActiveScheme`, and x64-aligned `WTSINFOEXW` Console Session / `Win+L` Lock detection.
+  - Upgraded to **`SmbusIinEcBridgeV7`**: atomic 2-burst SMBus reads/writes, `WaitEcPortQuiet(40)` (`0x33` mask), removed `DrainObf()`, `BeginBurst()` pre-quiet check, `Thread.SpinWait(64)` VM-EXIT throttling, tighter burst timeouts, `EcBusyForOsException` polite yield, and phase-synced `PhaseLock` quiet sleep (30-cycle minimum retention, `3800 ms` cap, instant `>= 50 mWh` drop abort, and `Priority 5` task scheduling so `AboveNormal` burst threads are never preempted by normal-priority games).
+  - Added **`-Action Power`** (`Watts`/`Monitor` — flicker-free color-coded `82`-col dashboard with session timer, Curr/Min/Avg/Max for APU, dGPU, Silicon Total, calibrated load-scaled `Est. Total DC` with DPM stale-charge clamp, GPU & CPU/ACPI temperatures, true `RemainingCapacity` `mWh`/`Wh` Battery Drain Guard `Ever Drained?` tracker, live profile/mode sync, `[R]` live reset, `[Q]` exit, and separated static legend), **`-Action SetMode`**, **`-Action Recommend`**, **`-Action Restart`**, **`-Action CheckUpstream`**, interactive profile selector (`150W` / `160W` / `170W` / `180W`, hard cap `180W` / `0x1200`), live `daemon_state.json` status, `PT20S` boot delay, early `Global\SmbusIinFix_Daemon` mutex guard, PID-reuse fix, USB-C PD low-churn Standby, cold-boot PawnIO retries, monotonic `Stopwatch` timers, and atomic `config.json` writes.
 - **`ACTPFix` & `ProjectHookFix`:**
   - Ported `WaitEcPortQuiet(100)` (`0x33` mask), removed `DrainObf()`, lowered priority to `AboveNormal`, and fixed retry backoff (`ActpEcBridgeV3`, `ProjectHookEcBridgeV3`).
   - Added model-aware wattage ceilings (`ACTPFix`: compact `ANV15-*` / slim `ANV16S-*` / `ANV17-I31` capped at `0x07` [180 W] without `-Force`, `0x08` [230 W] allowed on `ANV16-72`; `ProjectHookFix`: `0x08` [180 W] default / `0x0A` [230 W] allowlist) + interactive selectors.
@@ -56,7 +55,7 @@ A comprehensive technical guide covering the root causes of the **~135 W input p
 3. [Device & BIOS Variant Compatibility Matrix](#3-device--bios-variant-compatibility-matrix)
 4. [Windows Installation & Management (PowerShell + PawnIO)](#4-windows-installation--management-powershell--pawnio)
 5. [Important Warnings & Disclaimer](#5-important-warnings--disclaimer)
-6. [☕ Donate](#donate)
+6. [Credits & Upstream Attribution](#6-credits--upstream-attribution)
 7. [License](#7-license)
 
 ---
@@ -358,9 +357,6 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\SmbusI
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action Uninstall
 ```
 
-> [!TIP]
-> If this guide unlocked your power limit and stopped battery drain, consider [buying me a coffee ☕](#donate).
-
 ---
 
 ## 5. Important Warnings & Disclaimer
@@ -379,29 +375,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\SmbusI
 
 ---
 
-## Donate
+## 6. Credits & Upstream Attribution
 
-If you find this project useful, you can support its development by buying me a coffee ☕ via **Buy Me a Coffee** or **cryptocurrency**:
-
-[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-faxcon94-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/faxcon94)
-
-<details open>
-<summary><b>☕ Show Crypto Wallet Addresses</b></summary>
-<br>
-
-| Network | Supported Assets | Deposit Address |
-| :--- | :--- | :--- |
-| **BNB Smart Chain (`BEP20`)** | `USDT`, `USDC`, `ETH`, `SOL`, `BNB` | `0x0ec7f4908d373c389fa4159276611e9d34b7030f` |
-| **Arbitrum One** | `ETH`, `USDC` *(Native)*, `USDT` | `0x0ec7f4908d373c389fa4159276611e9d34b7030f` |
-| **Base** | `ETH`, `USDC` *(Native)* | `0x0ec7f4908d373c389fa4159276611e9d34b7030f` |
-| **Polygon (`PoS`)** | `USDC` *(Native)*, `USDT` | `0x0ec7f4908d373c389fa4159276611e9d34b7030f` |
-| **Ethereum (`ERC20`)** | `ETH`, `USDC`, `USDT` | `0x0ec7f4908d373c389fa4159276611e9d34b7030f` |
-| **Solana (`SOL`)** | `SOL` | `FZRXHT9BM8Hn734xBqLQFFpd6uRutQRM8BYVYd9dnxA5` |
-| **Tron (`TRC20`)** | `USDT`, `TRX` | `TE1fbXFgZBHFgf3xYSGThU2KpoPCyDjRxM` |
-
-> **Important:** Please send **only** the listed assets over the exact networks specified above (e.g., native USDC rather than bridged USDC.e). Transfers sent via unsupported networks or unlisted contracts cannot be credited.
-
-</details>
+- **Original Upstream Project (`v0.3.0`):** Created by **[Faxcon](https://github.com/Faxcon/acer-nitro-power-limit-unlock)** — firmware reverse-engineering of Acer Nitro Compal/Quanta UEFI DXE & EC power limits, device/BIOS compatibility matrix, and the original `v0.3.0` `ProjectHookFix`, `ACTPFix`, and `SmbusIinFix` foundation.
+- **Signed Kernel Driver:** **[PawnIO](https://pawnio.eu)** and **`LpcACPIEC.bin`** by **[namazso](https://github.com/namazso/PawnIO.Modules)**.
+- **Hardened Fork (`v0.4.3-fork`):** Maintained at [`T3ll3S-05/acer-nitro-power-limit-unlock`](https://github.com/T3ll3S-05/acer-nitro-power-limit-unlock).
 
 ---
 
