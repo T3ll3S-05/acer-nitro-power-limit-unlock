@@ -1,5 +1,5 @@
 # smbus_iin_ctl.ps1
-# Version: 0.4.0-fork (based on upstream v0.3.0)
+# Version: 0.4.1-fork (based on upstream v0.3.0)
 # Master management CLI for SmbusIinFix (%ProgramData%\SmbusIinFix)
 #
 # Actions:
@@ -50,7 +50,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$ScriptVersion         = "0.4.0-fork"
+$ScriptVersion         = "0.4.1-fork"
 $UpstreamBaseVersion   = "0.3.0"
 $UpstreamRepo          = "Faxcon/acer-nitro-power-limit-unlock"
 
@@ -380,8 +380,8 @@ function Write-ConfigFile {
         [int]$StandbyMs = 1500,
         [string]$RunMode = "Smart",
         [double]$WakeMeasuredW = 80.0,
-        [double]$WakeDgpuW = 30.0,
-        [double]$WakeApuW = 48.0,
+        [double]$WakeDgpuW = 35.0,
+        [double]$WakeApuW = 72.0,
         [int]$IdleCooldown = 5,
         [bool]$PhaseLock = $true,
         [bool]$EventShield = $true,
@@ -538,6 +538,7 @@ public sealed class CtlPowerMonitorV1 : IDisposable {
     private IntPtr _pdhQuery = IntPtr.Zero;
     private IntPtr _cntApu = IntPtr.Zero;
     private IntPtr _cntPkg = IntPtr.Zero;
+    private IntPtr _cntTotal = IntPtr.Zero;
     private IntPtr _nvmlMod = IntPtr.Zero;
     private bool _nvmlInited = false;
     private bool _nvmlUnavailable = false;
@@ -555,6 +556,8 @@ public sealed class CtlPowerMonitorV1 : IDisposable {
     private bool _hasCpuBase = false;
     private double _cachedApuW = -1.0;
     private double _cachedPkgW = -1.0;
+    private double _cachedTotalW = -1.0;
+    private bool _hasValidEnergyReading = false;
     private int _zeroPdhStreak = 0;
 
     public CtlPowerMonitorV1() {
@@ -572,10 +575,8 @@ public sealed class CtlPowerMonitorV1 : IDisposable {
             IntPtr c;
             if (PdhAddEnglishCounterW(_pdhQuery, @"\Energy Meter(Apu Power)\Power", IntPtr.Zero, out c) == 0) _cntApu = c;
             if (PdhAddEnglishCounterW(_pdhQuery, @"\Energy Meter(RAPL_Package0_PKG)\Power", IntPtr.Zero, out c) == 0) _cntPkg = c;
-            if (_cntApu == IntPtr.Zero && _cntPkg == IntPtr.Zero) {
-                if (PdhAddEnglishCounterW(_pdhQuery, @"\Energy Meter(_Total)\Power", IntPtr.Zero, out c) == 0) _cntPkg = c;
-            }
-            if (_cntApu != IntPtr.Zero || _cntPkg != IntPtr.Zero) PdhCollectQueryData(_pdhQuery);
+            if (PdhAddEnglishCounterW(_pdhQuery, @"\Energy Meter(_Total)\Power", IntPtr.Zero, out c) == 0) _cntTotal = c;
+            if (_cntApu != IntPtr.Zero || _cntPkg != IntPtr.Zero || _cntTotal != IntPtr.Zero) PdhCollectQueryData(_pdhQuery);
         } catch { }
     }
 
@@ -660,27 +661,32 @@ public sealed class CtlPowerMonitorV1 : IDisposable {
     public CtlPowerSample Sample() {
         CtlPowerSample s = new CtlPowerSample();
         s.ApuWatts = -1.0; s.CpuPkgWatts = -1.0; s.BatteryPercent = -1;
-        s.HasEnergyMeter = (_cntApu != IntPtr.Zero || _cntPkg != IntPtr.Zero);
-        if (_pdhQuery != IntPtr.Zero && s.HasEnergyMeter && PdhCollectQueryData(_pdhQuery) == 0) {
+        bool hasAnyPdh = (_cntApu != IntPtr.Zero || _cntPkg != IntPtr.Zero || _cntTotal != IntPtr.Zero);
+        if (_pdhQuery != IntPtr.Zero && hasAnyPdh && PdhCollectQueryData(_pdhQuery) == 0) {
             uint t; PDH_FMT_COUNTERVALUE v;
-            double rawApu = -1.0; double rawPkg = -1.0;
+            double rawApu = -1.0; double rawPkg = -1.0; double rawTot = -1.0;
             if (_cntApu != IntPtr.Zero && PdhGetFormattedCounterValue(_cntApu, PDH_FMT_DOUBLE, out t, out v) == 0 && v.CStatus == 0) rawApu = v.doubleValue / 1000.0;
             if (_cntPkg != IntPtr.Zero && PdhGetFormattedCounterValue(_cntPkg, PDH_FMT_DOUBLE, out t, out v) == 0 && v.CStatus == 0) rawPkg = v.doubleValue / 1000.0;
-            if (rawApu > 0.05 || rawPkg > 0.05) {
+            if (_cntTotal != IntPtr.Zero && PdhGetFormattedCounterValue(_cntTotal, PDH_FMT_DOUBLE, out t, out v) == 0 && v.CStatus == 0) rawTot = v.doubleValue / 1000.0;
+            if (rawApu > 0.05 || rawPkg > 0.05 || rawTot > 0.05) {
                 if (rawApu >= 0.0) _cachedApuW = rawApu;
                 if (rawPkg >= 0.0) _cachedPkgW = rawPkg;
+                if (rawTot >= 0.0) _cachedTotalW = rawTot;
+                _hasValidEnergyReading = true;
                 _zeroPdhStreak = 0;
             } else {
                 _zeroPdhStreak++;
                 if (_zeroPdhStreak >= 3) {
                     if (rawApu >= 0.0) _cachedApuW = rawApu;
                     if (rawPkg >= 0.0) _cachedPkgW = rawPkg;
+                    if (rawTot >= 0.0) _cachedTotalW = rawTot;
                 }
             }
         }
+        s.HasEnergyMeter = hasAnyPdh && _hasValidEnergyReading && (_zeroPdhStreak < 20);
         s.ApuWatts = _cachedApuW;
-        s.CpuPkgWatts = _cachedPkgW;
-        s.SocWatts = (s.ApuWatts >= 0.0) ? s.ApuWatts : ((s.CpuPkgWatts >= 0.0) ? s.CpuPkgWatts : 0.0);
+        s.CpuPkgWatts = (_cachedPkgW >= 0.0) ? _cachedPkgW : _cachedTotalW;
+        s.SocWatts = (s.ApuWatts > 0.05) ? s.ApuWatts : ((s.CpuPkgWatts > 0.05) ? s.CpuPkgWatts : ((_cachedTotalW > 0.05) ? _cachedTotalW : 0.0));
 
         int nvPs = GetNvidiaPowerState();
         if (nvPs > 1) {
@@ -731,7 +737,7 @@ public sealed class CtlPowerMonitorV1 : IDisposable {
     }
 
     $vInfo = Get-AcerNitroVariantInfo
-    $cfgProfile = "160W"; $cfgMode = "Smart"; $targetWatts = 160; $wakeMeas = 80.0; $wakeDgpu = 30.0; $wakeApu = 48.0
+    $cfgProfile = "160W"; $cfgMode = "Smart"; $targetWatts = 160; $wakeMeas = 80.0; $wakeDgpu = 35.0; $wakeApu = 72.0
     try {
         if (Test-Path -Path $ConfigPath -ErrorAction SilentlyContinue) {
             $c = Get-Content -Path $ConfigPath -Raw -ErrorAction Stop | ConvertFrom-Json
@@ -788,7 +794,7 @@ public sealed class CtlPowerMonitorV1 : IDisposable {
                 } catch { }
             }
 
-            $needsBoost = ($s.BatteryDischarging -or ($s.DischargeWatts -ge 0.15) -or ($s.MeasuredWatts -ge $wakeMeas) -or ($s.DgpuWatts -ge $wakeDgpu) -or ($s.SocWatts -ge $wakeApu) -or ($s.CpuPercent -ge 65.0))
+            $needsBoost = ($s.BatteryDischarging -or ($s.DischargeWatts -ge 0.15) -or ($s.MeasuredWatts -ge $wakeMeas) -or ($s.DgpuWatts -ge $wakeDgpu) -or ($s.SocWatts -ge $wakeApu) -or ((-not $s.HasEnergyMeter) -and (($s.CpuPercent -ge 60.0) -or (($s.DgpuWatts -ge 15.0) -and ($s.CpuPercent -ge 45.0)))))
             if ($null -ne $liveStateObj -and $liveStateObj.State) {
                 $pioStr = if ($liveStateObj.PawnIoOpen) { "PawnIO OPEN" } else { "PawnIO CLOSED" }
                 $pqStr  = if ($liveStateObj.State -eq "Active" -and $liveStateObj.PhaseQuietMs -gt 0) { " | PhaseQuiet=$($liveStateObj.PhaseQuietMs)ms" } else { "" }
@@ -1126,12 +1132,12 @@ switch ($Action) {
             Copy-Item -Path $blobSrc -Destination $blobDst -Force
         }
 
-        # Preserve custom StandbyIntervalMs / Smart settings if reinstalling; upgrade old 25s/70W defaults to near-on-demand 5s/80W
+        # Preserve custom StandbyIntervalMs / Smart settings if reinstalling; auto-upgrade prior v0.4.0 defaults to v0.4.1 near-on-demand defaults
         $standbyMs   = 1500
         $runMode     = $Mode
         $wakeMeas    = 80.0
-        $wakeDgpu    = 30.0
-        $wakeApu     = 48.0
+        $wakeDgpu    = 35.0
+        $wakeApu     = 72.0
         $coolSec     = $CooldownSec
         $phaseLock   = $true
         $eventShield = $true
@@ -1145,8 +1151,8 @@ switch ($Action) {
                     $runMode = [string]$oldCfg.Mode
                 }
                 if ($null -ne $oldCfg.WakeMeasuredWatts -and ([double]$oldCfg.WakeMeasuredWatts -ne 70.0)) { $wakeMeas = [double]$oldCfg.WakeMeasuredWatts }
-                if ($null -ne $oldCfg.WakeDgpuWatts     -and ([double]$oldCfg.WakeDgpuWatts     -ne 25.0)) { $wakeDgpu = [double]$oldCfg.WakeDgpuWatts }
-                if ($null -ne $oldCfg.WakeApuWatts      -and ([double]$oldCfg.WakeApuWatts      -ne 45.0)) { $wakeApu  = [double]$oldCfg.WakeApuWatts }
+                if ($null -ne $oldCfg.WakeDgpuWatts     -and ([double]$oldCfg.WakeDgpuWatts -notin @(25.0, 30.0))) { $wakeDgpu = [double]$oldCfg.WakeDgpuWatts }
+                if ($null -ne $oldCfg.WakeApuWatts      -and ([double]$oldCfg.WakeApuWatts  -notin @(45.0, 48.0))) { $wakeApu  = [double]$oldCfg.WakeApuWatts }
                 if ((-not $PSBoundParameters.ContainsKey("CooldownSec")) -and ($null -ne $oldCfg.IdleCooldownSec) -and ([int]$oldCfg.IdleCooldownSec -ne 25)) {
                     $coolSec = [int]$oldCfg.IdleCooldownSec
                 }
@@ -1284,8 +1290,8 @@ switch ($Action) {
         $currentStandby = 1500
         $currentMode    = $Mode
         $wakeMeas       = 80.0
-        $wakeDgpu       = 30.0
-        $wakeApu        = 48.0
+        $wakeDgpu       = 35.0
+        $wakeApu        = 72.0
         $coolSec        = $CooldownSec
         $phaseLock      = $true
         $eventShield    = $true
@@ -1346,8 +1352,8 @@ switch ($Action) {
         $poll     = if ($existingCfg.PollIntervalMs) { [int]$existingCfg.PollIntervalMs } else { 150 }
         $standby  = if ($existingCfg.StandbyIntervalMs) { [int]$existingCfg.StandbyIntervalMs } else { 1500 }
         $wakeMeas = if ($null -ne $existingCfg.WakeMeasuredWatts) { [double]$existingCfg.WakeMeasuredWatts } else { 80.0 }
-        $wakeDgpu = if ($null -ne $existingCfg.WakeDgpuWatts) { [double]$existingCfg.WakeDgpuWatts } else { 30.0 }
-        $wakeApu  = if ($null -ne $existingCfg.WakeApuWatts) { [double]$existingCfg.WakeApuWatts } else { 48.0 }
+        $wakeDgpu = if ($null -ne $existingCfg.WakeDgpuWatts) { [double]$existingCfg.WakeDgpuWatts } else { 35.0 }
+        $wakeApu  = if ($null -ne $existingCfg.WakeApuWatts) { [double]$existingCfg.WakeApuWatts } else { 72.0 }
         $coolSec  = if ($PSBoundParameters.ContainsKey("CooldownSec")) { $CooldownSec } elseif ($null -ne $existingCfg.IdleCooldownSec) { [int]$existingCfg.IdleCooldownSec } else { 5 }
         $pLock    = if ($null -ne $existingCfg.PhaseLockEnabled) { [bool]$existingCfg.PhaseLockEnabled } else { $true }
         $eShield  = if ($null -ne $existingCfg.EventShieldEnabled) { [bool]$existingCfg.EventShieldEnabled } else { $true }

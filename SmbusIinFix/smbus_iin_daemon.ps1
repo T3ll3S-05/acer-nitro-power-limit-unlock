@@ -1,23 +1,23 @@
 # smbus_iin_daemon.ps1
-# Version: 0.4.0-fork (based on upstream v0.3.0)
+# Version: 0.4.1-fork (based on upstream v0.3.0)
 # SmbusIinFix - Compal EC SMBus SMPR Charger IC IIN_HOST Watchdog
 # Targets Acer Nitro ANV16-42 / ANV16-61 / ANV17-41 / ANV17-61 (KH62H / KH62K)
 # and Intel Compal variants (ANV16S-71 $KH63U / ANV16-71 $KH62T).
 # Keeps TI BQ24780S Charger IC IIN_HOST (reg 0x3F) raised via EC SMBus (SMPR 0x08/0x09)
 # using PawnIO + signed LpcACPIEC.bin (Core Isolation / Memory Integrity compatible).
 #
-# v0.4.0-fork Architecture (Near-On-Demand Smart Engine + OS Event Shield + Phase-Locked 2-Burst EC):
+# v0.4.1-fork Architecture (Near-On-Demand Smart Engine + OS Event Shield + Phase-Locked 2-Burst EC):
 #   - Mode = "Smart" (default):
 #       * Idle / Light Use (browser, GitHub, office, YouTube, idle charging): enters EcoStandby with
 #         PawnIO handle CLOSED -> ZERO PawnIO IOCTLs, ZERO EC port 0x62/0x66 traffic, ZERO ACPI EventID 15.
-#       * Monitors real-time APU/CPU RAPL power (Windows Energy Meter), NVIDIA dGPU power (NVML,
-#         D0-only so D3cold Optimus GPU is never woken), CPU%, and exact Battery Rate (mW) via
-#         native Windows APIs every 200 ms.
-#       * Instantly wakes (<25 ms) into Active enforcement for ANY heavy workload (games, render,
-#         compile, AI, video export, or any battery discharge >= 0.15 W) WELL BEFORE reaching the
-#         ~127-135 W stock EC cap (default wake at 80 W measured ~= 95 W DC -> ~32 W margin!),
-#         guaranteeing 0.00 W battery drain, and drops back to EcoStandby after a fast 5 s cooldown
-#         (near-on-demand without flapping during 1-3 s loading screens).
+#       * Monitors real-time APU/CPU RAPL power (Windows Energy Meter with live-reading verification),
+#         NVIDIA dGPU power (NVML, D0-only so D3cold Optimus GPU is never woken), CPU% (fallback only
+#         when Energy Meter is unavailable), and exact Battery Rate (mW) via native Windows APIs every 200 ms.
+#       * 2-Tier On-Demand Wake: ignores single-tick <400 ms desktop spikes while waking instantly (0 ms
+#         debounce) on high load (>= 100 W measured, >= 55 W dGPU, or any real battery discharge >= 0.15 W)
+#         and after 2 consecutive samples (400 ms) on sustained load (>= 80 W measured ~= 95 W DC, >= 35 W
+#         dGPU, or >= 72 W APU), guaranteeing 0.00 W battery drain, and drops back to EcoStandby after a
+#         fast 5 s cooldown (near-on-demand without flapping during 1-3 s loading screens).
 #   - OS Event Shield (SystemEventShieldV1, Session-0 safe, zero EC calls):
 #       * Automatically closes PawnIO and pauses EC writes for 1.5-5 s during ACPI/EC storm events:
 #         Suspend/Resume (Modern Standby/Sleep), Lid Close/Open, Display Off/On, NitroSense /
@@ -40,7 +40,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$ScriptVersion       = "0.4.0-fork"
+$ScriptVersion       = "0.4.1-fork"
 $UpstreamBaseVersion = "0.3.0"
 
 $InstallDir     = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
@@ -371,8 +371,8 @@ function Read-Config {
         StandbyIntervalMs      = 1500
         Mode                   = "Smart"
         WakeMeasuredWatts      = 80.0
-        WakeDgpuWatts          = 30.0
-        WakeApuWatts           = 48.0
+        WakeDgpuWatts          = 35.0
+        WakeApuWatts           = 72.0
         IdleCooldownSec        = 5
         PhaseLockEnabled       = $true
         EventShieldEnabled     = $true
@@ -418,8 +418,8 @@ function Read-Config {
         $cfg.Mode = "Smart"
     }
     if ($cfg.WakeMeasuredWatts -lt 30.0 -or $cfg.WakeMeasuredWatts -gt 115.0) { $cfg.WakeMeasuredWatts = 80.0 }
-    if ($cfg.WakeDgpuWatts     -lt 10.0 -or $cfg.WakeDgpuWatts     -gt 80.0)  { $cfg.WakeDgpuWatts     = 30.0 }
-    if ($cfg.WakeApuWatts      -lt 20.0 -or $cfg.WakeApuWatts      -gt 90.0)  { $cfg.WakeApuWatts      = 48.0 }
+    if ($cfg.WakeDgpuWatts     -lt 10.0 -or $cfg.WakeDgpuWatts     -gt 85.0)  { $cfg.WakeDgpuWatts     = 35.0 }
+    if ($cfg.WakeApuWatts      -lt 20.0 -or $cfg.WakeApuWatts      -gt 105.0) { $cfg.WakeApuWatts      = 72.0 }
     if ($cfg.IdleCooldownSec   -lt 3    -or $cfg.IdleCooldownSec   -gt 300)   { $cfg.IdleCooldownSec   = 5 }
 
     if (([int]$cfg.TargetWord -band 0x003F) -ne 0) {
@@ -976,6 +976,7 @@ public sealed class SystemPowerTelemetryV1 : IDisposable {
     private IntPtr _pdhQuery = IntPtr.Zero;
     private IntPtr _cntApu = IntPtr.Zero;
     private IntPtr _cntPkg = IntPtr.Zero;
+    private IntPtr _cntTotal = IntPtr.Zero;
     private IntPtr _nvmlMod = IntPtr.Zero;
     private bool _nvmlInited = false;
     private bool _nvmlUnavailable = false;
@@ -998,9 +999,15 @@ public sealed class SystemPowerTelemetryV1 : IDisposable {
     private long _lastPdhMs = -1000L;
     private double _cachedApuW = -1.0;
     private double _cachedPkgW = -1.0;
+    private double _cachedTotalW = -1.0;
+    private bool _hasValidEnergyReading = false;
     private int _zeroPdhStreak = 0;
 
-    public bool HasEnergyMeter { get { return _cntApu != IntPtr.Zero || _cntPkg != IntPtr.Zero; } }
+    // Only report HasEnergyMeter=true once a real non-zero power sample (>0.05 W) has been observed and counter is alive.
+    // (Prevents false HasEnergyMeter=true when PdhAddEnglishCounterW accepts a non-existent instance name on Intel/LTSC!)
+    public bool HasEnergyMeter {
+        get { return (_cntApu != IntPtr.Zero || _cntPkg != IntPtr.Zero || _cntTotal != IntPtr.Zero) && _hasValidEnergyReading && (_zeroPdhStreak < 20); }
+    }
     public bool HasNvml { get { return _nvmlInited; } }
 
     public SystemPowerTelemetryV1() {
@@ -1016,12 +1023,12 @@ public sealed class SystemPowerTelemetryV1 : IDisposable {
             if (PdhOpenQueryW(null, IntPtr.Zero, out q) != 0) return;
             _pdhQuery = q;
             IntPtr c;
+            // Register all 3 standard Energy Meter paths (AMD Apu Power, Intel/AMD RAPL PKG, generic _Total)
+            // because PdhAddEnglishCounterW can return 0 even when a specific instance doesn't exist on this CPU.
             if (PdhAddEnglishCounterW(_pdhQuery, @"\Energy Meter(Apu Power)\Power", IntPtr.Zero, out c) == 0) _cntApu = c;
             if (PdhAddEnglishCounterW(_pdhQuery, @"\Energy Meter(RAPL_Package0_PKG)\Power", IntPtr.Zero, out c) == 0) _cntPkg = c;
-            if (_cntApu == IntPtr.Zero && _cntPkg == IntPtr.Zero) {
-                if (PdhAddEnglishCounterW(_pdhQuery, @"\Energy Meter(_Total)\Power", IntPtr.Zero, out c) == 0) _cntPkg = c;
-            }
-            if (_cntApu != IntPtr.Zero || _cntPkg != IntPtr.Zero) {
+            if (PdhAddEnglishCounterW(_pdhQuery, @"\Energy Meter(_Total)\Power", IntPtr.Zero, out c) == 0) _cntTotal = c;
+            if (_cntApu != IntPtr.Zero || _cntPkg != IntPtr.Zero || _cntTotal != IntPtr.Zero) {
                 PdhCollectQueryData(_pdhQuery);
             }
         } catch { }
@@ -1129,9 +1136,8 @@ public sealed class SystemPowerTelemetryV1 : IDisposable {
         s.ApuWatts = -1.0;
         s.CpuPkgWatts = -1.0;
         s.BatteryPercent = -1;
-        s.HasEnergyMeter = HasEnergyMeter;
 
-        if (_pdhQuery != IntPtr.Zero && (_cntApu != IntPtr.Zero || _cntPkg != IntPtr.Zero)) {
+        if (_pdhQuery != IntPtr.Zero && (_cntApu != IntPtr.Zero || _cntPkg != IntPtr.Zero || _cntTotal != IntPtr.Zero)) {
             long nowMs = _pdhSw.ElapsedMilliseconds;
             if ((nowMs - _lastPdhMs) >= 350) {
                 _lastPdhMs = nowMs;
@@ -1140,29 +1146,37 @@ public sealed class SystemPowerTelemetryV1 : IDisposable {
                     PDH_FMT_COUNTERVALUE v;
                     double rawApu = -1.0;
                     double rawPkg = -1.0;
+                    double rawTot = -1.0;
                     if (_cntApu != IntPtr.Zero && PdhGetFormattedCounterValue(_cntApu, PDH_FMT_DOUBLE, out t, out v) == 0 && v.CStatus == 0) {
                         rawApu = v.doubleValue / 1000.0;
                     }
                     if (_cntPkg != IntPtr.Zero && PdhGetFormattedCounterValue(_cntPkg, PDH_FMT_DOUBLE, out t, out v) == 0 && v.CStatus == 0) {
                         rawPkg = v.doubleValue / 1000.0;
                     }
-                    if (rawApu > 0.05 || rawPkg > 0.05) {
+                    if (_cntTotal != IntPtr.Zero && PdhGetFormattedCounterValue(_cntTotal, PDH_FMT_DOUBLE, out t, out v) == 0 && v.CStatus == 0) {
+                        rawTot = v.doubleValue / 1000.0;
+                    }
+                    if (rawApu > 0.05 || rawPkg > 0.05 || rawTot > 0.05) {
                         if (rawApu >= 0.0) _cachedApuW = rawApu;
                         if (rawPkg >= 0.0) _cachedPkgW = rawPkg;
+                        if (rawTot >= 0.0) _cachedTotalW = rawTot;
+                        _hasValidEnergyReading = true;
                         _zeroPdhStreak = 0;
                     } else {
                         _zeroPdhStreak++;
                         if (_zeroPdhStreak >= 3) {
                             if (rawApu >= 0.0) _cachedApuW = rawApu;
                             if (rawPkg >= 0.0) _cachedPkgW = rawPkg;
+                            if (rawTot >= 0.0) _cachedTotalW = rawTot;
                         }
                     }
                 }
             }
             s.ApuWatts = _cachedApuW;
-            s.CpuPkgWatts = _cachedPkgW;
+            s.CpuPkgWatts = (_cachedPkgW >= 0.0) ? _cachedPkgW : _cachedTotalW;
         }
-        s.SocWatts = (s.ApuWatts >= 0.0) ? s.ApuWatts : ((s.CpuPkgWatts >= 0.0) ? s.CpuPkgWatts : 0.0);
+        s.HasEnergyMeter = HasEnergyMeter;
+        s.SocWatts = (s.ApuWatts > 0.05) ? s.ApuWatts : ((s.CpuPkgWatts > 0.05) ? s.CpuPkgWatts : ((_cachedTotalW > 0.05) ? _cachedTotalW : 0.0));
 
         int nvPs = GetNvidiaPowerState();
         if (nvPs > 1) {
@@ -1640,19 +1654,33 @@ function Publish-DaemonState {
     } catch { }
 }
 
-function Test-SmartDemandWake {
+function Test-SmartDemandInstantWake {
     param([PowerTelemetrySample]$Sample, [hashtable]$Config)
-    # Instant zero-drain safety net (any real battery discharge while on AC wakes immediately!)
+    # Tier 1 (0 ms debounce): Instant wake on ANY real battery drain OR clear high load approaching stock cap
     if ($Sample.BatteryDischarging -or ($Sample.DischargeWatts -ge 0.15)) { return $true }
-    # When Display is OFF, stay in EcoStandby (0 EC traffic) unless real battery discharge occurs above
     if (($null -ne $eventShield) -and $Config.EventShieldEnabled -and $eventShield.IsDisplayOff) { return $false }
-    # Real-time component power thresholds (well below ~127 W stock cap for 0.00 W battery drain)
+    if ($Sample.MeasuredWatts -ge ([Math]::Max(95.0, $Config.WakeMeasuredWatts + 20.0))) { return $true }
+    if ($Sample.DgpuWatts     -ge ([Math]::Max(50.0, $Config.WakeDgpuWatts     + 20.0))) { return $true }
+    return $false
+}
+
+function Test-SmartDemandSustainedWake {
+    param([PowerTelemetrySample]$Sample, [hashtable]$Config)
+    # Tier 2 (2 consecutive samples = 400 ms debounce): Ignores 1-tick desktop/browser spikes, wakes cleanly for real load
+    if (($null -ne $eventShield) -and $Config.EventShieldEnabled -and $eventShield.IsDisplayOff) { return $false }
     if ($Sample.MeasuredWatts -ge $Config.WakeMeasuredWatts) { return $true }
     if ($Sample.DgpuWatts     -ge $Config.WakeDgpuWatts)     { return $true }
     if ($Sample.SocWatts      -ge $Config.WakeApuWatts)      { return $true }
-    # CPU utilization fallback (for models without Windows Energy Meter, or sudden all-core burst)
-    if ((-not $Sample.HasEnergyMeter) -and ($Sample.CpuPercent -ge 35.0)) { return $true }
-    if ($Sample.CpuPercent -ge 65.0) { return $true }
+    # Fallback ONLY when Windows Energy Meter is unavailable/silent: combined active dGPU + CPU load
+    if ((-not $Sample.HasEnergyMeter) -and ($Sample.DgpuWatts -ge 15.0) -and ($Sample.CpuPercent -ge 45.0)) { return $true }
+    return $false
+}
+
+function Test-SmartDemandWake {
+    param([PowerTelemetrySample]$Sample, [hashtable]$Config)
+    if (Test-SmartDemandInstantWake -Sample $Sample -Config $Config) { return $true }
+    if (Test-SmartDemandSustainedWake -Sample $Sample -Config $Config) { return $true }
+    if ((-not $Sample.HasEnergyMeter) -and (-not (($null -ne $eventShield) -and $Config.EventShieldEnabled -and $eventShield.IsDisplayOff)) -and ($Sample.CpuPercent -ge 60.0)) { return $true }
     return $false
 }
 
@@ -1661,11 +1689,10 @@ function Test-SmartDemandHold {
     # Lower hysteresis release thresholds to avoid flapping during 1-3 s loading screens
     if ($Sample.BatteryDischarging -or ($Sample.DischargeWatts -ge 0.10)) { return $true }
     if (($null -ne $eventShield) -and $Config.EventShieldEnabled -and $eventShield.IsDisplayOff) { return $false }
-    if ($Sample.MeasuredWatts -ge ([Math]::Max(30.0, $Config.WakeMeasuredWatts - 18.0))) { return $true }
-    if ($Sample.DgpuWatts     -ge ([Math]::Max(10.0, $Config.WakeDgpuWatts     - 12.0))) { return $true }
-    if ($Sample.SocWatts      -ge ([Math]::Max(20.0, $Config.WakeApuWatts      - 13.0))) { return $true }
-    if ((-not $Sample.HasEnergyMeter) -and ($Sample.CpuPercent -ge 25.0)) { return $true }
-    if ($Sample.CpuPercent -ge 45.0) { return $true }
+    if ($Sample.MeasuredWatts -ge ([Math]::Max(30.0, $Config.WakeMeasuredWatts - 15.0))) { return $true }
+    if ($Sample.DgpuWatts     -ge ([Math]::Max(10.0, $Config.WakeDgpuWatts     - 13.0))) { return $true }
+    if ($Sample.SocWatts      -ge ([Math]::Max(20.0, $Config.WakeApuWatts      - 14.0))) { return $true }
+    if ((-not $Sample.HasEnergyMeter) -and (($Sample.CpuPercent -ge 45.0) -or (($Sample.DgpuWatts -ge 12.0) -and ($Sample.CpuPercent -ge 35.0)))) { return $true }
     return $false
 }
 
@@ -1931,8 +1958,8 @@ try {
     }
     Set-Content -Path $PidFile -Value $PID -Encoding ASCII -Force
 
-    # Prime telemetry baseline
-    Start-Sleep -Milliseconds 150
+    # Prime telemetry baseline (>= 400 ms so Windows Energy Meter delivers its first real non-zero reading)
+    Start-Sleep -Milliseconds 400
     $initTele = $telemetry.Sample()
 
     Write-Log ("DAEMON STARTED (v{0}, PID={1}): Profile={2}, Target=0x{3:X4} ({4}), Mode={5}, PhaseLock={6}, EventShield={7} ({8} OS hooks), ActivePoll={9}ms, Wake>={10:F0}W (dGPU>={11:F0}W, APU>={12:F0}W, Cooldown={13}s)" -f $ScriptVersion, $PID, $cfg.Profile, $cfg.TargetWord, $targetDesc, $cfg.Mode, $cfg.PhaseLockEnabled, $cfg.EventShieldEnabled, $(if ($null -ne $eventShield) { $eventShield.RegisteredCallbacks } else { 0 }), $cfg.PollIntervalMs, $cfg.WakeMeasuredWatts, $cfg.WakeDgpuWatts, $cfg.WakeApuWatts, $cfg.IdleCooldownSec)
@@ -1959,11 +1986,13 @@ try {
     $pollsSinceReapply    = 0
     $didPhaseQuietSleep   = $false
 
-    $activeTickCount      = 0
-    $consecutiveErrors    = 0
-    $reapplyCount         = 0
-    $smartWakeCount       = 0
-    $recoveredGlitchCount = 0
+    $activeTickCount        = 0
+    $consecutiveErrors      = 0
+    $reapplyCount           = 0
+    $smartWakeCount         = 0
+    $smartWakeStreak        = 0
+    $smartCpuFallbackStreak = 0
+    $recoveredGlitchCount   = 0
     $wasShieldPaused      = $false
     $lastShieldReason     = ""
     $lastStandbyEc04      = -2
@@ -2017,6 +2046,8 @@ try {
                     $lastReapplyMonoMs = -1L
                     $pollsSinceReapply = 0
                     $didPhaseQuietSleep = $false
+                    $smartWakeStreak = 0
+                    $smartCpuFallbackStreak = 0
                     Write-Log ("EVENT SHIELD PAUSE: {0} (pausing {1:F1}s, PawnIO CLOSED -> 0 EC traffic)." -f $shReason, ($shRemMs / 1000.0))
                     Publish-DaemonState -StateName "EventPaused" -Detail $shReason -PhaseQuietMs $phaseQuietMs -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $eventShield.PauseEventCount -PawnIoOpen $false
                 }
@@ -2160,8 +2191,21 @@ try {
             if ($bridge.IsOpen) { $bridge.Dispose() }
             $tele = $telemetry.Sample()
 
-            if ($cfg.Mode -eq "AlwaysOn" -or (Test-SmartDemandWake -Sample $tele -Config $cfg)) {
-                # Load spike or battery discharge detected -> wake PawnIO & enforce TargetWord immediately (<25 ms!)
+            $instantWake   = Test-SmartDemandInstantWake   -Sample $tele -Config $cfg
+            $sustainedWake = Test-SmartDemandSustainedWake -Sample $tele -Config $cfg
+            if ($sustainedWake) { $smartWakeStreak++ } else { $smartWakeStreak = 0 }
+
+            $dispOffNow = (($null -ne $eventShield) -and $cfg.EventShieldEnabled -and $eventShield.IsDisplayOff)
+            if ((-not $tele.HasEnergyMeter) -and (-not $dispOffNow) -and ($tele.CpuPercent -ge 60.0)) {
+                $smartCpuFallbackStreak++
+            } else {
+                $smartCpuFallbackStreak = 0
+            }
+
+            if ($cfg.Mode -eq "AlwaysOn" -or $instantWake -or ($smartWakeStreak -ge 2) -or ($smartCpuFallbackStreak -ge 3)) {
+                # Sustained heavy load, high power spike, or battery discharge detected -> wake PawnIO & enforce TargetWord!
+                $smartWakeStreak = 0
+                $smartCpuFallbackStreak = 0
                 try {
                     Open-PawnIoWithRetry -MaxAttempts 3 -DelayMs 200
                     $quickEc04 = Invoke-WithEcLock -TimeoutMs 500 -Action { return [int]$bridge.ReadEcRam(0x04) }
@@ -2359,6 +2403,8 @@ try {
                 $lastReapplyMonoMs = -1L
                 $pollsSinceReapply = 0
                 $didPhaseQuietSleep = $false
+                $smartWakeStreak = 0
+                $smartCpuFallbackStreak = 0
                 Publish-DaemonState -StateName "EcoStandby" -Detail "Idle / Light Load (0 EC calls)" -PhaseQuietMs $phaseQuietMs -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $false
                 continue
             }
