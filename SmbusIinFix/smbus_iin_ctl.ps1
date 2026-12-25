@@ -1,5 +1,5 @@
 # smbus_iin_ctl.ps1
-# Version: 0.4.1-fork (based on upstream v0.3.0)
+# Version: 0.4.2-fork (based on upstream v0.3.0)
 # Master management CLI for SmbusIinFix (%ProgramData%\SmbusIinFix)
 #
 # Actions:
@@ -50,7 +50,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$ScriptVersion         = "0.4.1-fork"
+$ScriptVersion         = "0.4.2-fork"
 $UpstreamBaseVersion   = "0.3.0"
 $UpstreamRepo          = "Faxcon/acer-nitro-power-limit-unlock"
 
@@ -379,9 +379,7 @@ function Write-ConfigFile {
         [int]$PollMs,
         [int]$StandbyMs = 1500,
         [string]$RunMode = "Smart",
-        [double]$WakeMeasuredW = 80.0,
-        [double]$WakeDgpuW = 35.0,
-        [double]$WakeApuW = 72.0,
+        [double]$WakeDcW = 102.0,
         [int]$IdleCooldown = 5,
         [bool]$PhaseLock = $true,
         [bool]$EventShield = $true,
@@ -396,9 +394,7 @@ function Write-ConfigFile {
         Mode                   = $RunMode
         PollIntervalMs         = $PollMs
         StandbyIntervalMs      = $StandbyMs
-        WakeMeasuredWatts      = $WakeMeasuredW
-        WakeDgpuWatts          = $WakeDgpuW
-        WakeApuWatts           = $WakeApuW
+        WakeDcWatts            = $WakeDcW
         IdleCooldownSec        = $IdleCooldown
         PhaseLockEnabled       = $PhaseLock
         EventShieldEnabled     = $EventShield
@@ -737,15 +733,13 @@ public sealed class CtlPowerMonitorV1 : IDisposable {
     }
 
     $vInfo = Get-AcerNitroVariantInfo
-    $cfgProfile = "160W"; $cfgMode = "Smart"; $targetWatts = 160; $wakeMeas = 80.0; $wakeDgpu = 35.0; $wakeApu = 72.0
+    $cfgProfile = "160W"; $cfgMode = "Smart"; $targetWatts = 160; $wakeDc = 102.0
     try {
         if (Test-Path -Path $ConfigPath -ErrorAction SilentlyContinue) {
             $c = Get-Content -Path $ConfigPath -Raw -ErrorAction Stop | ConvertFrom-Json
             if ($c.Profile) { $cfgProfile = [string]$c.Profile }
             if ($c.Mode)    { $cfgMode = [string]$c.Mode }
-            if ($null -ne $c.WakeMeasuredWatts) { $wakeMeas = [double]$c.WakeMeasuredWatts }
-            if ($null -ne $c.WakeDgpuWatts)     { $wakeDgpu = [double]$c.WakeDgpuWatts }
-            if ($null -ne $c.WakeApuWatts)      { $wakeApu  = [double]$c.WakeApuWatts }
+            if ($null -ne $c.WakeDcWatts) { $wakeDc = [double]$c.WakeDcWatts }
             if ($cfgProfile -match '^(\d+)W$')  { $targetWatts = [int]$Matches[1] }
         }
     } catch { }
@@ -794,7 +788,8 @@ public sealed class CtlPowerMonitorV1 : IDisposable {
                 } catch { }
             }
 
-            $needsBoost = ($s.BatteryDischarging -or ($s.DischargeWatts -ge 0.15) -or ($s.MeasuredWatts -ge $wakeMeas) -or ($s.DgpuWatts -ge $wakeDgpu) -or ($s.SocWatts -ge $wakeApu) -or ((-not $s.HasEnergyMeter) -and (($s.CpuPercent -ge 60.0) -or (($s.DgpuWatts -ge 15.0) -and ($s.CpuPercent -ge 45.0)))))
+            $effDcNow = if ($s.HasEnergyMeter) { $s.EstimatedDcWatts } else { ($s.CpuPercent * 0.80) + $s.DgpuWatts + $s.ChargeWatts + 15.0 }
+            $needsBoost = ($s.BatteryDischarging -or ($s.DischargeWatts -ge 0.15) -or ($effDcNow -ge $wakeDc))
             if ($null -ne $liveStateObj -and $liveStateObj.State) {
                 $pioStr = if ($liveStateObj.PawnIoOpen) { "PawnIO OPEN" } else { "PawnIO CLOSED" }
                 $pqStr  = if ($liveStateObj.State -eq "Active" -and $liveStateObj.PhaseQuietMs -gt 0) { " | PhaseQuiet=$($liveStateObj.PhaseQuietMs)ms" } else { "" }
@@ -855,7 +850,7 @@ public sealed class CtlPowerMonitorV1 : IDisposable {
             Write-Output "--------------------------------------------------------------------------"
             Write-Output ([string]::Format($inv, "Measured Sum : {0,6:F2} W  (APU/CPU + dGPU + Battery Charge)", $s.MeasuredWatts))
             Write-Output ([string]::Format($inv, "Est. Total DC: {0,6:F1} W  (Measured + ~15 W display/RAM/SSD/fans)", $s.EstimatedDcWatts))
-            Write-Output ([string]::Format($inv, "Load Bar     : [{0}] {1:F0} / {2:F0} W  (Stock Cap ~135 W)", $bar, $s.EstimatedDcWatts, $barMax))
+            Write-Output ([string]::Format($inv, "Load Bar     : [{0}] {1:F0} / {2:F0} W  (Smart Wake: {3:F0} W | Stock Cap: ~127 W)", $bar, $s.EstimatedDcWatts, $barMax, $wakeDc))
             if ($MaxSamples -eq 0) {
                 Write-Output "Press Ctrl+C to exit. (Refreshing every ${IntervalMs} ms - 0 EC / 0 PawnIO calls)"
             }
@@ -1132,12 +1127,10 @@ switch ($Action) {
             Copy-Item -Path $blobSrc -Destination $blobDst -Force
         }
 
-        # Preserve custom StandbyIntervalMs / Smart settings if reinstalling; auto-upgrade prior v0.4.0 defaults to v0.4.1 near-on-demand defaults
+        # Preserve custom StandbyIntervalMs / Smart settings if reinstalling; upgrade cleanly to v0.4.2 Total-DC defaults
         $standbyMs   = 1500
         $runMode     = $Mode
-        $wakeMeas    = 80.0
-        $wakeDgpu    = 35.0
-        $wakeApu     = 72.0
+        $wakeDc      = 102.0
         $coolSec     = $CooldownSec
         $phaseLock   = $true
         $eventShield = $true
@@ -1150,9 +1143,7 @@ switch ($Action) {
                 if ((-not $PSBoundParameters.ContainsKey("Mode")) -and $oldCfg.Mode -and ($oldCfg.Mode -in @("Smart", "AlwaysOn"))) {
                     $runMode = [string]$oldCfg.Mode
                 }
-                if ($null -ne $oldCfg.WakeMeasuredWatts -and ([double]$oldCfg.WakeMeasuredWatts -ne 70.0)) { $wakeMeas = [double]$oldCfg.WakeMeasuredWatts }
-                if ($null -ne $oldCfg.WakeDgpuWatts     -and ([double]$oldCfg.WakeDgpuWatts -notin @(25.0, 30.0))) { $wakeDgpu = [double]$oldCfg.WakeDgpuWatts }
-                if ($null -ne $oldCfg.WakeApuWatts      -and ([double]$oldCfg.WakeApuWatts  -notin @(45.0, 48.0))) { $wakeApu  = [double]$oldCfg.WakeApuWatts }
+                if ($null -ne $oldCfg.WakeDcWatts) { $wakeDc = [double]$oldCfg.WakeDcWatts }
                 if ((-not $PSBoundParameters.ContainsKey("CooldownSec")) -and ($null -ne $oldCfg.IdleCooldownSec) -and ([int]$oldCfg.IdleCooldownSec -ne 25)) {
                     $coolSec = [int]$oldCfg.IdleCooldownSec
                 }
@@ -1161,11 +1152,11 @@ switch ($Action) {
             } catch { }
         }
 
-        Write-ConfigFile -Prof $selectedProfile -PollMs $PollIntervalMs -StandbyMs $standbyMs -RunMode $runMode -WakeMeasuredW $wakeMeas -WakeDgpuW $wakeDgpu -WakeApuW $wakeApu -IdleCooldown $coolSec -PhaseLock $phaseLock -EventShield $eventShield -AllowUnsupported:([bool]$Force) -AllowHighPower:$highPowerOverride
+        Write-ConfigFile -Prof $selectedProfile -PollMs $PollIntervalMs -StandbyMs $standbyMs -RunMode $runMode -WakeDcW $wakeDc -IdleCooldown $coolSec -PhaseLock $phaseLock -EventShield $eventShield -AllowUnsupported:([bool]$Force) -AllowHighPower:$highPowerOverride
         Protect-InstallDirectoryAcl -Path $InstallDir
 
         $pInfo = $ProfileMap[$selectedProfile]
-        Write-Output ("Configured profile: {0} ({1} -> {2} mA effective, {3}, mode={4}, cooldown={5}s, phaseLock={6}, eventShield={7}, poll={8} ms)" -f $selectedProfile, $pInfo.WordHex, $pInfo.EffectiveMa, $pInfo.ApproxWatts, $runMode, $coolSec, $phaseLock, $eventShield, $PollIntervalMs)
+        Write-Output ("Configured profile: {0} ({1} -> {2} mA effective, {3}, mode={4}, wakeDC={5:F0}W, cooldown={6}s, phaseLock={7}, eventShield={8}, poll={9} ms)" -f $selectedProfile, $pInfo.WordHex, $pInfo.EffectiveMa, $pInfo.ApproxWatts, $runMode, $wakeDc, $coolSec, $phaseLock, $eventShield, $PollIntervalMs)
 
         Write-Output "Running pre-install hardware diagnostic..."
         $diagArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $DaemonScript, "-DiagnosticOnly")
@@ -1289,9 +1280,7 @@ switch ($Action) {
         $currentPoll    = $PollIntervalMs
         $currentStandby = 1500
         $currentMode    = $Mode
-        $wakeMeas       = 80.0
-        $wakeDgpu       = 35.0
-        $wakeApu        = 72.0
+        $wakeDc         = 102.0
         $coolSec        = $CooldownSec
         $phaseLock      = $true
         $eventShield    = $true
@@ -1309,9 +1298,7 @@ switch ($Action) {
                 if ((-not $PSBoundParameters.ContainsKey("Mode")) -and $existingCfg.Mode -and ($existingCfg.Mode -in @("Smart", "AlwaysOn"))) {
                     $currentMode = [string]$existingCfg.Mode
                 }
-                if ($null -ne $existingCfg.WakeMeasuredWatts) { $wakeMeas    = [double]$existingCfg.WakeMeasuredWatts }
-                if ($null -ne $existingCfg.WakeDgpuWatts)     { $wakeDgpu    = [double]$existingCfg.WakeDgpuWatts }
-                if ($null -ne $existingCfg.WakeApuWatts)      { $wakeApu     = [double]$existingCfg.WakeApuWatts }
+                if ($null -ne $existingCfg.WakeDcWatts) { $wakeDc = [double]$existingCfg.WakeDcWatts }
                 if ((-not $PSBoundParameters.ContainsKey("CooldownSec")) -and ($null -ne $existingCfg.IdleCooldownSec)) { $coolSec = [int]$existingCfg.IdleCooldownSec }
                 if ($null -ne $existingCfg.PhaseLockEnabled)  { $phaseLock   = [bool]$existingCfg.PhaseLockEnabled }
                 if ($null -ne $existingCfg.EventShieldEnabled){ $eventShield = [bool]$existingCfg.EventShieldEnabled }
@@ -1332,7 +1319,7 @@ switch ($Action) {
 
         $highPowerOverride = Assert-ProfileAllowedForModel -SelectedProfile $selectedProfile -Guidance $guidance -AllowOverride:$Force
 
-        Write-ConfigFile -Prof $selectedProfile -PollMs $currentPoll -StandbyMs $currentStandby -RunMode $currentMode -WakeMeasuredW $wakeMeas -WakeDgpuW $wakeDgpu -WakeApuW $wakeApu -IdleCooldown $coolSec -PhaseLock $phaseLock -EventShield $eventShield -AllowUnsupported:$allowUnsup -AllowHighPower:$highPowerOverride
+        Write-ConfigFile -Prof $selectedProfile -PollMs $currentPoll -StandbyMs $currentStandby -RunMode $currentMode -WakeDcW $wakeDc -IdleCooldown $coolSec -PhaseLock $phaseLock -EventShield $eventShield -AllowUnsupported:$allowUnsup -AllowHighPower:$highPowerOverride
         $pInfo = $ProfileMap[$selectedProfile]
         Write-Output ("Profile set to {0}: IIN_HOST={1} ({2} mA effective, {3}, Mode={4})." -f $selectedProfile, $pInfo.WordHex, $pInfo.EffectiveMa, $pInfo.ApproxWatts, $currentMode)
         Show-ProfileSafetyWarning -SelectedProfile $selectedProfile -Guidance $guidance
@@ -1351,16 +1338,14 @@ switch ($Action) {
         $prof     = if ($existingCfg.Profile -and ($existingCfg.Profile -in $ProfileOrder)) { [string]$existingCfg.Profile } else { "160W" }
         $poll     = if ($existingCfg.PollIntervalMs) { [int]$existingCfg.PollIntervalMs } else { 150 }
         $standby  = if ($existingCfg.StandbyIntervalMs) { [int]$existingCfg.StandbyIntervalMs } else { 1500 }
-        $wakeMeas = if ($null -ne $existingCfg.WakeMeasuredWatts) { [double]$existingCfg.WakeMeasuredWatts } else { 80.0 }
-        $wakeDgpu = if ($null -ne $existingCfg.WakeDgpuWatts) { [double]$existingCfg.WakeDgpuWatts } else { 35.0 }
-        $wakeApu  = if ($null -ne $existingCfg.WakeApuWatts) { [double]$existingCfg.WakeApuWatts } else { 72.0 }
+        $wakeDc   = if ($null -ne $existingCfg.WakeDcWatts) { [double]$existingCfg.WakeDcWatts } else { 102.0 }
         $coolSec  = if ($PSBoundParameters.ContainsKey("CooldownSec")) { $CooldownSec } elseif ($null -ne $existingCfg.IdleCooldownSec) { [int]$existingCfg.IdleCooldownSec } else { 5 }
         $pLock    = if ($null -ne $existingCfg.PhaseLockEnabled) { [bool]$existingCfg.PhaseLockEnabled } else { $true }
         $eShield  = if ($null -ne $existingCfg.EventShieldEnabled) { [bool]$existingCfg.EventShieldEnabled } else { $true }
         $allowU   = if ($null -ne $existingCfg.AllowUnsupportedModel) { [bool]$existingCfg.AllowUnsupportedModel } else { $false }
         $allowH   = if ($null -ne $existingCfg.AllowHighPowerOverride) { [bool]$existingCfg.AllowHighPowerOverride } else { $false }
 
-        Write-ConfigFile -Prof $prof -PollMs $poll -StandbyMs $standby -RunMode $Mode -WakeMeasuredW $wakeMeas -WakeDgpuW $wakeDgpu -WakeApuW $wakeApu -IdleCooldown $coolSec -PhaseLock $pLock -EventShield $eShield -AllowUnsupported:$allowU -AllowHighPower:$allowH
+        Write-ConfigFile -Prof $prof -PollMs $poll -StandbyMs $standby -RunMode $Mode -WakeDcW $wakeDc -IdleCooldown $coolSec -PhaseLock $pLock -EventShield $eShield -AllowUnsupported:$allowU -AllowHighPower:$allowH
         if ($Mode -eq "Smart") {
             Write-Output ("Mode set to SMART (Cooldown={0}s, EventShield={1}): 0 EC/PawnIO traffic at idle/browser, instant <25ms wake under load (0.00 W drain), Phase-Locked EC engine when active." -f $coolSec, $eShield)
         } else {
@@ -1401,7 +1386,8 @@ switch ($Action) {
             $cPl     = if ($null -ne $c.PhaseLockEnabled) { [bool]$c.PhaseLockEnabled } else { $true }
             $cShield = if ($null -ne $c.EventShieldEnabled) { [bool]$c.EventShieldEnabled } else { $true }
             $cCool   = if ($null -ne $c.IdleCooldownSec) { [int]$c.IdleCooldownSec } else { 5 }
-            Write-Output ("Config      : Profile={0}, Target={1} ({2} mA effective), Mode={3}, Cooldown={4}s, PhaseLock={5}, EventShield={6}, Poll={7}ms" -f $c.Profile, $c.TargetWord, $c.EffectiveCurrentMa, $cMode, $cCool, $cPl, $cShield, $c.PollIntervalMs)
+            $cWakeDc = if ($null -ne $c.WakeDcWatts) { [double]$c.WakeDcWatts } else { 102.0 }
+            Write-Output ("Config      : Profile={0}, Target={1} ({2} mA effective), Mode={3}, WakeDC={4:F0}W, Cooldown={5}s, PhaseLock={6}, EventShield={7}, Poll={8}ms" -f $c.Profile, $c.TargetWord, $c.EffectiveCurrentMa, $cMode, $cWakeDc, $cCool, $cPl, $cShield, $c.PollIntervalMs)
         }
         if (Test-Path $StateFile) {
             try {
