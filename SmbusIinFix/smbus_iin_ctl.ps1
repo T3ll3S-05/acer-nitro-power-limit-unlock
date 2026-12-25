@@ -1,5 +1,5 @@
 # smbus_iin_ctl.ps1
-# Version: 0.4.3-fork (based on upstream v0.3.0)
+# Version: 0.4.4-fork (based on upstream v0.3.0)
 # Master management CLI for SmbusIinFix (%ProgramData%\SmbusIinFix)
 #
 # Actions:
@@ -15,6 +15,10 @@
 #   Power            - Live real-time power monitor (APU/CPU, NVIDIA dGPU, Battery Drain/Charge, Est. Total DC W; no Admin, 0 EC traffic)
 #   Watts            - Alias for Power
 #   Monitor          - Alias for Power
+#   Stats            - Show persistent cumulative daemon stats (MIN/AVG/MAX power, temps, Active vs Eco time, drain audit; no Admin)
+#   Log              - Alias for Stats (shows stats + recent 1-minute CSV history)
+#   History          - Alias for Stats -Tail 15 (shows stats + recent 1-minute CSV history)
+#   ResetStats       - Zero cumulative session stats on the running daemon without restarting it (Admin)
 #   Recommend        - Show detected laptop specs, safe wattage profiles, and adapter requirements (read-only)
 #   Status           - Show daemon, task, active profile/mode, model guidance, and live hardware telemetry
 #   Diagnostic       - Run read-only variant & hardware check without modifying anything
@@ -23,7 +27,7 @@
 
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet("Install", "Uninstall", "Start", "Stop", "Restart", "DisableAutoStart", "EnableAutoStart", "SetProfile", "SetMode", "Power", "Watts", "Monitor", "Recommend", "Status", "Diagnostic", "CheckUpstream", "CheckUpdate")]
+    [ValidateSet("Install", "Uninstall", "Start", "Stop", "Restart", "DisableAutoStart", "EnableAutoStart", "SetProfile", "SetMode", "Power", "Watts", "Monitor", "Stats", "Log", "History", "ResetStats", "Recommend", "Status", "Diagnostic", "CheckUpstream", "CheckUpdate")]
     [string]$Action,
 
     [ValidateSet("150W", "160W", "170W", "180W")]
@@ -44,27 +48,34 @@ param(
     [ValidateRange(0, 3600)]
     [int]$Samples = 0,
 
+    [ValidateRange(0, 200)]
+    [int]$Tail = 0,
+
+    [switch]$ResetStats,
     [switch]$Force,
     [switch]$Interactive,
     [switch]$DisableUpdateCheck  # Deprecated no-op kept for CLI backward compatibility (auto-updater removed in fork)
 )
 
 $ErrorActionPreference = "Stop"
-$ScriptVersion         = "0.4.3-fork"
+$ScriptVersion         = "0.4.4-fork"
 $UpstreamBaseVersion   = "0.3.0"
 $UpstreamRepo          = "Faxcon/acer-nitro-power-limit-unlock"
 
-$InstallDir    = Join-Path $env:ProgramData "SmbusIinFix"
-$TaskName      = "SmbusIinFix_Watchdog"
-$SourceDir     = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
-$ConfigPath    = Join-Path $InstallDir "config.json"
-$DaemonScript  = Join-Path $InstallDir "smbus_iin_daemon.ps1"
-$TaskScript    = Join-Path $InstallDir "smbus_iin_task.ps1"
-$PidFile       = Join-Path $InstallDir "smbus_iin_daemon.pid"
-$StateFile     = Join-Path $InstallDir "daemon_state.json"
-$StopFlagFile  = Join-Path $InstallDir "stop.flag"
-$LogFile       = Join-Path $InstallDir "smbus_iin_daemon.log"
-$PsExe         = Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\powershell.exe"
+$InstallDir     = Join-Path $env:ProgramData "SmbusIinFix"
+$TaskName       = "SmbusIinFix_Watchdog"
+$SourceDir      = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+$ConfigPath     = Join-Path $InstallDir "config.json"
+$DaemonScript   = Join-Path $InstallDir "smbus_iin_daemon.ps1"
+$TaskScript     = Join-Path $InstallDir "smbus_iin_task.ps1"
+$PidFile        = Join-Path $InstallDir "smbus_iin_daemon.pid"
+$StateFile      = Join-Path $InstallDir "daemon_state.json"
+$StatsFile      = Join-Path $InstallDir "session_stats.json"
+$HistoryCsvFile = Join-Path $InstallDir "telemetry_history.csv"
+$ResetStatsFlag = Join-Path $InstallDir "reset_stats.flag"
+$StopFlagFile   = Join-Path $InstallDir "stop.flag"
+$LogFile        = Join-Path $InstallDir "smbus_iin_daemon.log"
+$PsExe          = Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\powershell.exe"
 
 $ProfileOrder = @("150W", "160W", "170W", "180W")
 $ProfileMap = @{
@@ -80,7 +91,8 @@ function Test-IsAdministrator {
     return $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-if (($Action -notin @("Recommend", "Power", "Watts", "Monitor", "CheckUpstream", "CheckUpdate")) -and (-not (Test-IsAdministrator))) {
+$needsAdmin = ($Action -notin @("Recommend", "Power", "Watts", "Monitor", "Stats", "Log", "History", "CheckUpstream", "CheckUpdate")) -or $ResetStats.IsPresent
+if ($needsAdmin -and (-not (Test-IsAdministrator))) {
     throw "Please run this command in an elevated PowerShell (Run as Administrator)."
 }
 
@@ -850,6 +862,8 @@ public sealed class CtlPowerMonitorV2 : IDisposable {
     $stGpuTemp        = New-StatBucket
     $stCpuTemp        = New-StatBucket
     $startBattPct     = -1
+    $startBattPctAc   = -1
+    $wasAcOnline      = $false
     $startRemMwh      = [uint32]0
     $peakRemMwh       = [uint32]0
     $maxMwhDrop       = [uint32]0
@@ -904,13 +918,20 @@ public sealed class CtlPowerMonitorV2 : IDisposable {
             $cleanEstDc = $cleanMeasW + $cleanOver
 
             if ($startBattPct -lt 0 -and $s.BatteryPercent -ge 0) { $startBattPct = $s.BatteryPercent }
-            if ($startRemMwh -eq 0 -and $s.RemainingCapacityMwh -gt 0) {
-                $startRemMwh = $s.RemainingCapacityMwh
-                $peakRemMwh  = $s.RemainingCapacityMwh
+            if ($startRemMwh -eq 0 -and $s.RemainingCapacityMwh -gt 0) { $startRemMwh = $s.RemainingCapacityMwh }
+            if ($s.AcOnline) {
+                if (-not $wasAcOnline) {
+                    # Just plugged into AC (or started on AC): baseline AC drain guard from current charge
+                    $peakRemMwh     = $s.RemainingCapacityMwh
+                    $startBattPctAc = $s.BatteryPercent
+                }
+                $wasAcOnline = $true
+                if ($s.RemainingCapacityMwh -gt $peakRemMwh) { $peakRemMwh = $s.RemainingCapacityMwh }
+                $curMwhDrop = if ($peakRemMwh -gt $s.RemainingCapacityMwh -and $s.RemainingCapacityMwh -gt 0) { [uint32]($peakRemMwh - $s.RemainingCapacityMwh) } else { [uint32]0 }
+                if ($curMwhDrop -gt $maxMwhDrop) { $maxMwhDrop = $curMwhDrop }
+            } else {
+                $wasAcOnline = $false
             }
-            if ($s.RemainingCapacityMwh -gt $peakRemMwh) { $peakRemMwh = $s.RemainingCapacityMwh }
-            $curMwhDrop = if ($peakRemMwh -gt $s.RemainingCapacityMwh -and $s.RemainingCapacityMwh -gt 0) { [uint32]($peakRemMwh - $s.RemainingCapacityMwh) } else { [uint32]0 }
-            if ($curMwhDrop -gt $maxMwhDrop) { $maxMwhDrop = $curMwhDrop }
             if ($s.HasEnergyMeter -or $s.SocWatts -gt 0.05) { Add-StatSample -Bucket $stApu -Value $s.SocWatts }
             if ($s.HasNvml -or (-not $s.DgpuAwake))         { Add-StatSample -Bucket $stDgpu -Value $s.DgpuWatts }
             Add-StatSample -Bucket $stSilicon -Value $siliconW
@@ -996,27 +1017,28 @@ public sealed class CtlPowerMonitorV2 : IDisposable {
                 $engineLine2 = "Counters -> (start daemon to view live counters)"
             }
 
-            # Track battery drain & charge records (uses BOTH live Rate AND real RemainingCapacity mWh drops
-            # so Acer ACPI _BST sign quirks or 15s OS rate caching can NEVER hide real battery drain!)
-            if ($effChargeW -gt $maxChargeW) { $maxChargeW = $effChargeW }
-            if ($s.BatteryDischarging -or $s.DischargeWatts -ge 0.05) {
-                $everDrained = $true
-                $drainEventTicks++
-                $drainTotalSec += ($IntervalMs / 1000.0)
-                if ($s.DischargeWatts -ge $maxDrainW) {
-                    $maxDrainW = $s.DischargeWatts
-                    $peakDrainContext = [string]::Format($inv, "@ {0:F1}W DC ({1})", $cleanEstDc, $engineStateShort)
+            # Track AC battery drain & charge records ONLY when AC is plugged in (on battery, laptop runs OEM stock!)
+            if ($s.AcOnline) {
+                if ($effChargeW -gt $maxChargeW) { $maxChargeW = $effChargeW }
+                if ($s.BatteryDischarging -or $s.DischargeWatts -ge 0.05) {
+                    $everDrained = $true
+                    $drainEventTicks++
+                    $drainTotalSec += ($IntervalMs / 1000.0)
+                    if ($s.DischargeWatts -ge $maxDrainW) {
+                        $maxDrainW = $s.DischargeWatts
+                        $peakDrainContext = [string]::Format($inv, "@ {0:F1}W DC ({1})", $cleanEstDc, $engineStateShort)
+                    }
                 }
+                $mwhDrained = ($maxMwhDrop -ge 80) -or ($startBattPctAc -ge 0 -and $s.BatteryPercent -ge 0 -and $s.BatteryPercent -lt $startBattPctAc)
+                if ($mwhDrained) { $everDrained = $true }
             }
-            $mwhDrained = ($maxMwhDrop -ge 80) -or ($startBattPct -ge 0 -and $s.BatteryPercent -ge 0 -and $s.BatteryPercent -lt $startBattPct)
-            if ($mwhDrained) { $everDrained = $true }
 
             # Format session uptime (window session timer, NOT PC wall clock)
             $el = $sessionSw.Elapsed
             $sessionStr = "{0:00}:{1:00}:{2:00}" -f [int][Math]::Floor($el.TotalHours), $el.Minutes, $el.Seconds
 
-            # Dynamic colors (judge overload on real system load without battery charge, or true >cap drain)
-            $dcColor = if ($silDcOnly -ge ($targetWatts - 5) -or $s.BatteryDischarging) { "Red" } elseif ($cleanEstDc -ge 127.0) { "Yellow" } elseif ($cleanEstDc -ge $wakeDc) { "Cyan" } else { "Green" }
+            # Dynamic colors (on battery use calm OEM colors; never flash red overload/drain warnings when unplugged!)
+            $dcColor = if (-not $s.AcOnline) { "Gray" } elseif ($silDcOnly -ge ($targetWatts - 5) -or $s.BatteryDischarging) { "Red" } elseif ($cleanEstDc -ge 127.0) { "Yellow" } elseif ($cleanEstDc -ge $wakeDc) { "Cyan" } else { "Green" }
             $gpuTempColor = if (-not $s.DgpuAwake -or $s.DgpuTempC -le 0) { "DarkGray" } elseif ($s.DgpuTempC -ge 85) { "Red" } elseif ($s.DgpuTempC -ge 72) { "Yellow" } else { "Green" }
             $cpuTempColor = if (-not $s.HasCpuTemp) { "DarkGray" } elseif ($s.CpuTempC -ge 90.0) { "Red" } elseif ($s.CpuTempC -ge 78.0) { "Yellow" } else { "Green" }
 
@@ -1031,7 +1053,10 @@ public sealed class CtlPowerMonitorV2 : IDisposable {
 
             $battStateColor = "Green"
             $battRateTxt = "0.00W [Idle/Full]"
-            if ($s.BatteryDischarging -or $s.DischargeWatts -ge 0.05) {
+            if (-not $s.AcOnline) {
+                $battStateColor = "Gray"
+                $battRateTxt = if ($s.DischargeWatts -ge 0.05) { [string]::Format($inv, "-{0:F2}W [On Battery]", $s.DischargeWatts) } else { "0.00W [On Battery]" }
+            } elseif ($s.BatteryDischarging -or $s.DischargeWatts -ge 0.05) {
                 $battStateColor = "Red"
                 $battRateTxt = [string]::Format($inv, "-{0:F2}W [DRAINING!]", $s.DischargeWatts)
             } elseif ($s.BatteryCharging -or $s.ChargeWatts -ge 0.05) {
@@ -1124,11 +1149,13 @@ public sealed class CtlPowerMonitorV2 : IDisposable {
                     $avgMwhW = ($maxMwhDrop / 1000.0) / $elHrs
                     $drainTxt = [string]::Format($inv, "YES! Lost -{0} mWh (-{1:F2}Wh, ~{2:F1}W avg; OS rate lagged)", $maxMwhDrop, ($maxMwhDrop / 1000.0), $avgMwhW)
                 } else {
-                    $drainTxt = [string]::Format($inv, "YES! Battery % dropped ({0}% -> {1}%; OS rate lagged)", $startBattPct, $s.BatteryPercent)
+                    $drainTxt = [string]::Format($inv, "YES! Battery % dropped on AC ({0}% -> {1}%; OS rate lagged)", $startBattPctAc, $s.BatteryPercent)
                 }
                 Write-UiSegments @(@("  Ever Drained? : ", "DarkGray"), @($drainTxt, "Red")) $padW
+            } elseif (-not $s.AcOnline) {
+                Write-UiSegments @(@("  Ever Drained? : ", "DarkGray"), @("On Battery (OEM Standby - AC Drain Guard paused)", "DarkGray")) $padW
             } else {
-                $noDrainTxt = [string]::Format($inv, "NO (0 mWh lost | 0.00W peak drain | Max Chg: +{0:F1}W)", $maxChargeW)
+                $noDrainTxt = [string]::Format($inv, "NO (0 mWh lost on AC | 0.00W peak drain | Max Chg: +{0:F1}W)", $maxChargeW)
                 Write-UiSegments @(@("  Ever Drained? : ", "DarkGray"), @($noDrainTxt, "Green")) $padW
             }
             Write-UiLine "" "Gray" $padW
@@ -1166,8 +1193,10 @@ public sealed class CtlPowerMonitorV2 : IDisposable {
                                 $stGpuTemp = New-StatBucket
                                 $stCpuTemp = New-StatBucket
                                 $startBattPct     = $s.BatteryPercent
+                                $startBattPctAc   = if ($s.AcOnline) { $s.BatteryPercent } else { -1 }
+                                $wasAcOnline      = [bool]$s.AcOnline
                                 $startRemMwh      = $s.RemainingCapacityMwh
-                                $peakRemMwh       = $s.RemainingCapacityMwh
+                                $peakRemMwh       = if ($s.AcOnline) { $s.RemainingCapacityMwh } else { [uint32]0 }
                                 $maxMwhDrop       = [uint32]0
                                 $everDrained      = $false
                                 $maxDrainW        = 0.0
@@ -1699,6 +1728,188 @@ switch ($Action) {
 
     { $_ -in @("Power", "Watts", "Monitor") } {
         Invoke-LivePowerMonitor -IntervalMs $RefreshMs -MaxSamples $Samples
+    }
+
+    "ResetStats" {
+        if (-not (Test-Path $InstallDir)) { throw "SmbusIinFix is not installed in $InstallDir." }
+        $procs = @(Get-DaemonProcesses)
+        if ($procs.Count -gt 0) {
+            Set-Content -Path $ResetStatsFlag -Value "reset" -Encoding ASCII -Force
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            while ($sw.ElapsedMilliseconds -lt 3000 -and (Test-Path $ResetStatsFlag)) { Start-Sleep -Milliseconds 150 }
+            Write-Output ("Cumulative daemon stats reset cleanly (daemon PID={0} stayed running)." -f $procs[0].Id)
+        } else {
+            if (Test-Path $StatsFile) { Remove-Item -Path $StatsFile -Force -ErrorAction SilentlyContinue }
+            Write-Output "Daemon is stopped; cleared saved session_stats.json."
+        }
+    }
+
+    { $_ -in @("Stats", "Log", "History") } {
+        if ($ResetStats) {
+            if (-not (Test-Path $InstallDir)) { throw "SmbusIinFix is not installed in $InstallDir." }
+            $procs = @(Get-DaemonProcesses)
+            if ($procs.Count -gt 0) {
+                Set-Content -Path $ResetStatsFlag -Value "reset" -Encoding ASCII -Force
+                $sw = [System.Diagnostics.Stopwatch]::StartNew()
+                while ($sw.ElapsedMilliseconds -lt 3000 -and (Test-Path $ResetStatsFlag)) { Start-Sleep -Milliseconds 150 }
+                Write-Output ("Cumulative daemon stats reset cleanly (daemon PID={0})." -f $procs[0].Id)
+            } else {
+                if (Test-Path $StatsFile) { Remove-Item -Path $StatsFile -Force -ErrorAction SilentlyContinue }
+                Write-Output "Daemon is stopped; cleared saved session_stats.json."
+                break
+            }
+        }
+
+        if (-not (Test-Path $StatsFile)) {
+            Write-Output "No persistent stats found at: $StatsFile"
+            Write-Output "Install/restart SmbusIinFix v$ScriptVersion first so the daemon creates session_stats.json."
+            break
+        }
+
+        $st = Get-Content -Path $StatsFile -Raw -ErrorAction Stop | ConvertFrom-Json
+        $inv = [System.Globalization.CultureInfo]::InvariantCulture
+        $useColor = $false
+        try { $useColor = -not [Console]::IsOutputRedirected } catch { }
+
+        function Write-StatLine {
+            param([string]$Txt, [string]$Col = "Gray")
+            if ($useColor) { Write-Host $Txt -ForegroundColor $Col } else { Write-Output $Txt }
+        }
+        function Write-StatSegs {
+            param([object[]]$Segs)
+            if ($useColor) {
+                foreach ($sg in $Segs) { Write-Host ([string]$sg[0]) -ForegroundColor ([string]$sg[1]) -NoNewline }
+                Write-Host ""
+            } else {
+                $sb = New-Object System.Text.StringBuilder
+                foreach ($sg in $Segs) { [void]$sb.Append([string]$sg[0]) }
+                Write-Output $sb.ToString()
+            }
+        }
+        function Format-Dur {
+            param([double]$Sec)
+            $ts = [TimeSpan]::FromSeconds([Math]::Max(0.0, $Sec))
+            return ("{0:00}:{1:00}:{2:00}" -f [int][Math]::Floor($ts.TotalHours), $ts.Minutes, $ts.Seconds)
+        }
+        function Format-StatTriple {
+            param($AllB, $ActB, [string]$Unit)
+            $a1 = if ($null -ne $AllB -and $AllB.Samples -gt 0 -and $null -ne $AllB.Avg) { [string]::Format($inv, "{0:F1} {1}", [double]$AllB.Avg, $Unit) } else { "N/A" }
+            $a2 = if ($null -ne $ActB -and $ActB.Samples -gt 0 -and $null -ne $ActB.Avg) { [string]::Format($inv, "{0:F1} {1}", [double]$ActB.Avg, $Unit) } else { "N/A" }
+            $mx = if ($null -ne $AllB -and $AllB.Samples -gt 0 -and $null -ne $AllB.Max) { [string]::Format($inv, "{0:F1} {1}", [double]$AllB.Max, $Unit) } else { "N/A" }
+            return ("{0,10} {1,10} {2,10}" -f $a1, $a2, $mx)
+        }
+        function Format-TempTriple {
+            param($B)
+            if ($null -eq $B -or $B.Samples -le 0 -or $null -eq $B.Avg) { return ("{0,10} {1,10} {2,10}" -f "N/A", "N/A", "N/A") }
+            return ("{0,10} {1,10} {2,10}" -f ([string]::Format($inv, "{0:F1} C", [double]$B.Min)), ([string]::Format($inv, "{0:F1} C", [double]$B.Avg)), ([string]::Format($inv, "{0:F1} C", [double]$B.Max)))
+        }
+
+        $totS = [Math]::Max(1.0, [double]$st.UptimeSec)
+        $actPct = [Math]::Round(([double]$st.TimeActiveSec * 100.0) / $totS, 1)
+        $ecoPct = [Math]::Round(([double]$st.TimeEcoStandbySec * 100.0) / $totS, 1)
+        $pauPct = [Math]::Round(([double]$st.TimeEventPausedSec * 100.0) / $totS, 1)
+
+        $rule = "=" * 82
+        $sub  = "  " + ("-" * 80)
+        Write-StatLine $rule "DarkCyan"
+        Write-StatSegs @(@("  SmbusIinFix v$($st.Version)", "Cyan"), @("  |  ", "DarkGray"), @("Persistent Session Stats & Drain Audit", "White"))
+        Write-StatLine $rule "DarkCyan"
+        Write-StatSegs @(@("  Model   : ", "DarkGray"), @(("{0,-31}" -f "$($st.Model) ($($st.Variant))"), "White"), @("Profile : ", "DarkGray"), @("$($st.Profile) ($($st.TargetWord)) ", "Yellow"), @("[$($st.Mode)]", "White"))
+        Write-StatSegs @(@("  Started : ", "DarkGray"), @(("{0,-31}" -f $st.StartedLocal), "Cyan"), @("Uptime  : ", "DarkGray"), @((Format-Dur $st.UptimeSec), "White"), @("  (Updated: $($st.LastUpdatedLocal.Substring(11)))", "DarkGray"))
+        Write-StatSegs @(@("  State   : ", "DarkGray"), @("$($st.CurrentState) ($($st.CurrentDetail))", $(if ($st.CurrentState -eq "Active") { "Yellow" } elseif ($st.CurrentState -eq "EcoStandby") { "Green" } else { "Gray" })))
+        Write-StatSegs @(
+            @("  Time    : ", "DarkGray"),
+            @([string]::Format($inv, "Active {0} ({1:F1}%)", (Format-Dur $st.TimeActiveSec), $actPct), "Yellow"), @(" | ", "DarkGray"),
+            @([string]::Format($inv, "Eco 0-EC {0} ({1:F1}%)", (Format-Dur $st.TimeEcoStandbySec), $ecoPct), "Green"), @(" | ", "DarkGray"),
+            @([string]::Format($inv, "Paused {0:F0}s ({1:F1}%)", [double]$st.TimeEventPausedSec, $pauPct), "Magenta")
+        )
+        Write-StatLine ""
+        Write-StatSegs @(@("  POWER STATS (SINCE APPLIED)", "Cyan"), @(("{0,20}" -f ""), "Gray"), @(("{0,10} {1,10} {2,10}" -f "ALL AVG", "ACTIVE AVG", "MAX"), "DarkCyan"))
+        Write-StatLine $sub "DarkGray"
+        Write-StatSegs @(@("  APU / CPU      ", "White"), @(("{0,-32}" -f "(AMD/Intel Energy Meter)"), "DarkGray"), @((Format-StatTriple $st.PowerOverall.ApuW $st.PowerActive.ApuW "W"), "White"))
+        Write-StatSegs @(@("  NVIDIA dGPU    ", "White"), @(("{0,-32}" -f "(NVML D0-Only Sensor)"), "DarkGray"), @((Format-StatTriple $st.PowerOverall.DgpuW $st.PowerActive.DgpuW "W"), "Yellow"))
+        Write-StatSegs @(@("  Silicon Total  ", "Gray"),  @(("{0,-32}" -f "(APU + dGPU combined)"), "DarkGray"), @((Format-StatTriple $st.PowerOverall.SiliconW $st.PowerActive.SiliconW "W"), "Gray"))
+        Write-StatSegs @(@("  Sys DC (NoChg) ", "Cyan"),  @(("{0,-32}" -f "(Silicon + VRM/platform)"), "DarkGray"), @((Format-StatTriple $st.PowerOverall.SysDcW $st.PowerActive.SysDcW "W"), "Cyan"))
+        Write-StatSegs @(@("  Est. Total DC  ", "Cyan"),  @(("{0,-32}" -f "(Sys DC + clamped Charge)"), "DarkGray"), @((Format-StatTriple $st.PowerOverall.EstDcW $st.PowerActive.EstDcW "W"), "White"))
+        if ($st.PeakSiliconDetail) {
+            $pkTime = if ($st.PeakSiliconLocal -and $st.PeakSiliconLocal.Length -ge 19) { $st.PeakSiliconLocal.Substring(11, 8) } else { [string]$st.PeakSiliconLocal }
+            Write-StatSegs @(@("  Peak Silicon   : ", "DarkGray"), @("$($st.PeakSiliconDetail)", "White"), @(" @ $pkTime", "DarkGray"))
+        }
+        Write-StatLine ""
+        Write-StatSegs @(@("  TEMPERATURES", "Cyan"), @(("{0,35}" -f ""), "Gray"), @(("{0,10} {1,10} {2,10}" -f "MIN", "AVG", "MAX"), "DarkCyan"))
+        Write-StatLine $sub "DarkGray"
+        $gMax = if ($null -ne $st.Temperatures.GpuTempC.Max) { [double]$st.Temperatures.GpuTempC.Max } else { 0.0 }
+        $cMax = if ($null -ne $st.Temperatures.CpuTempC.Max) { [double]$st.Temperatures.CpuTempC.Max } else { 0.0 }
+        Write-StatSegs @(@("  NVIDIA dGPU    ", "White"), @(("{0,-32}" -f "(NVML Core Sensor)"), "DarkGray"), @((Format-TempTriple $st.Temperatures.GpuTempC), $(if ($gMax -ge 85) { "Red" } elseif ($gMax -ge 75) { "Yellow" } else { "Green" })))
+        Write-StatSegs @(@("  CPU / ACPI     ", "White"), @(("{0,-32}" -f "(Thermal Zone \_TZ.TZ01)"), "DarkGray"), @((Format-TempTriple $st.Temperatures.CpuTempC), $(if ($cMax -ge 90) { "Red" } elseif ($cMax -ge 78) { "Yellow" } else { "Green" })))
+        Write-StatLine ""
+        Write-StatLine "  BATTERY & TRUE mWh DRAIN AUDIT (AC ONLINE)" "Cyan"
+        Write-StatLine $sub "DarkGray"
+        $b = $st.Battery
+        $curWh = if ($b.MaxCapMwh -gt 0) { [string]::Format($inv, "{0:F1}/{1:F1}Wh", ($b.CurRemMwh / 1000.0), ($b.MaxCapMwh / 1000.0)) } else { "N/A" }
+        $minAcTxt = if ($b.MinPctAc -ge 0) { "$($b.MinPctAc)%" } else { "N/A" }
+        Write-StatSegs @(
+            @("  Battery Range  : ", "DarkGray"),
+            @("Start $($b.StartPct)% | Min(AC) $minAcTxt | Now $($b.CurPct)% ($curWh)", "White"),
+            @([string]::Format($inv, " | MaxChg +{0:F1}W", [double]$b.MaxChargeW), "Cyan")
+        )
+        if ($b.EverDrainedAc) {
+            Write-StatSegs @(
+                @("  Ever Drained?  : ", "DarkGray"),
+                @([string]::Format($inv, "YES! Max Drop -{0} mWh (-{1:F2}Wh) | Peak -{2:F2}W | {3} events", $b.MaxMwhDropAc, ($b.MaxMwhDropAc / 1000.0), [double]$b.PeakDrainW, $b.DrainEvents), "Red")
+            )
+            $dLog = @($b.DrainLog | Where-Object { $null -ne $_ })
+            if ($dLog.Count -gt 0) {
+                Write-StatLine "  Recent AC Drain Events:" "Yellow"
+                foreach ($ev in $dLog) {
+                    $tStr = if ($ev.AtLocal -and $ev.AtLocal.Length -ge 19) { $ev.AtLocal.Substring(11, 8) } else { [string]$ev.AtLocal }
+                    $rsn = ([string]$ev.Reason) -replace '^Rate ', '' -replace ' / ', '/'
+                    if ($rsn.Length -gt 14) { $rsn = $rsn.Substring(0, 14) }
+                    $stTxt = [string]$ev.State
+                    if ($stTxt.Length -gt 24) { $stTxt = $stTxt.Substring(0, 24) }
+                    Write-StatLine ([string]::Format($inv, "  {0} | {1,-14} | {2,3}% | {3,3:F0}W(G{4:F0}) | {5,2}C | {6}", $tStr, $rsn, $ev.BattPct, [double]$ev.EstDcW, [double]$ev.DgpuW, $ev.GpuTempC, $stTxt)) "Red"
+                }
+            }
+        } else {
+            Write-StatSegs @(
+                @("  Ever Drained?  : ", "DarkGray"),
+                @("NO (0 mWh lost on AC | 0.00W peak drain | 0 drain events)", "Green")
+            )
+        }
+        Write-StatLine ""
+        Write-StatLine "  ENGINE HEALTH & COUNTERS" "DarkCyan"
+        Write-StatLine $sub "DarkGray"
+        $cn = $st.Counters
+        Write-StatLine ("  Smart Wakes: {0} | EC Reapplies: {1} (PhaseQuiet: {2}ms) | Shield Pauses: {3}" -f $cn.SmartWakes, $cn.Reapplies, $cn.PhaseQuietMs, $cn.ShieldPauses) "Gray"
+        Write-StatLine ("  Recovered Glitches: {0} | Write Verify Retries: {1}" -f $cn.RecoveredGlitches, $cn.WriteVerifyRetries) "DarkGray"
+        Write-StatLine ("  Stats : {0}" -f $StatsFile) "DarkGray"
+        Write-StatLine ("  CSV   : {0}" -f $HistoryCsvFile) "DarkGray"
+        Write-StatLine $rule "DarkCyan"
+
+        $showTail = $Tail
+        if ($showTail -eq 0 -and ($Action -in @("Log", "History"))) { $showTail = 15 }
+        if ($showTail -gt 0) {
+            if (Test-Path $HistoryCsvFile) {
+                $rows = @(Import-Csv -Path $HistoryCsvFile | Select-Object -Last $showTail)
+                if ($rows.Count -gt 0) {
+                    Write-StatLine ""
+                    Write-StatLine ("  1-MINUTE ROLLING TELEMETRY HISTORY (Last {0} min, Watts / C)" -f $rows.Count) "Cyan"
+                    Write-StatLine $sub "DarkGray"
+                    Write-StatLine ("  {0,-8} {1,-9} {2,5} {3,5} {4,6} {5,6} {6,4} {7,4} {8,4} {9,6} {10,5}" -f "TIME", "STATE", "APU", "dGPU", "DCAVG", "DCMAX", "GPUC", "CPUC", "BATT", "mWh", "DROP") "DarkCyan"
+                    foreach ($r in $rows) {
+                        $tm = if ($r.Timestamp -and $r.Timestamp.Length -ge 19) { $r.Timestamp.Substring(11, 8) } else { [string]$r.Timestamp }
+                        $stShort = if ($r.State.Length -gt 9) { $r.State.Substring(0, 9) } else { $r.State }
+                        $col = if ([int]$r.MwhDropAc -ge 80) { "Red" } elseif ($r.State -eq "Active") { "Yellow" } else { "Gray" }
+                        Write-StatLine ("  {0,-8} {1,-9} {2,5} {3,5} {4,6} {5,6} {6,4} {7,4} {8,3}% {9,6} {10,5}" -f $tm, $stShort, $r.ApuAvgW, $r.DgpuAvgW, $r.EstDcAvgW, $r.EstDcMaxW, $r.GpuMaxC, $r.CpuMaxC, $r.BattPct, $r.RemMwh, $r.MwhDropAc) $col
+                    }
+                    Write-StatLine $rule "DarkCyan"
+                }
+            } else {
+                Write-StatLine "  (1-minute CSV history will appear after the first 60 seconds of uptime.)" "DarkGray"
+            }
+        } else {
+            Write-StatLine "  Tip: -Action Stats -Tail 15 (or -Action History) | -Action ResetStats to zero" "DarkGray"
+        }
     }
 
     "Status" {

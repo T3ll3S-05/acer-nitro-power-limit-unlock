@@ -1,12 +1,12 @@
 # smbus_iin_daemon.ps1
-# Version: 0.4.3-fork (based on upstream v0.3.0)
+# Version: 0.4.4-fork (based on upstream v0.3.0)
 # SmbusIinFix - Compal EC SMBus SMPR Charger IC IIN_HOST Watchdog
 # Targets Acer Nitro ANV16-42 / ANV16-61 / ANV17-41 / ANV17-61 (KH62H / KH62K)
 # and Intel Compal variants (ANV16S-71 $KH63U / ANV16-71 $KH62T).
 # Keeps TI BQ24780S Charger IC IIN_HOST (reg 0x3F) raised via EC SMBus (SMPR 0x08/0x09)
 # using PawnIO + signed LpcACPIEC.bin (Core Isolation / Memory Integrity compatible).
 #
-# v0.4.3-fork Architecture (Total-DC On-Demand Smart Engine + OS Event Shield + Phase-Locked 2-Burst EC):
+# v0.4.4-fork Architecture (Total-DC On-Demand Smart Engine + OS Event Shield + Phase-Locked 2-Burst EC + Persistent Stats Logger):
 #   - Mode = "Smart" (default):
 #       * Idle / Light Use / Game Installs / Light Games (<102 W Est. DC): stays in EcoStandby with
 #         PawnIO handle CLOSED -> ZERO PawnIO IOCTLs, ZERO EC port 0x62/0x66 traffic, ZERO ACPI EventID 15.
@@ -41,7 +41,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$ScriptVersion       = "0.4.3-fork"
+$ScriptVersion       = "0.4.4-fork"
 $UpstreamBaseVersion = "0.3.0"
 
 $InstallDir     = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
@@ -52,6 +52,9 @@ $BlobPath       = Join-Path $InstallDir "LpcACPIEC.bin"
 $LogFile        = Join-Path $InstallDir "smbus_iin_daemon.log"
 $PidFile        = Join-Path $InstallDir "smbus_iin_daemon.pid"
 $StateFile      = Join-Path $InstallDir "daemon_state.json"
+$StatsFile      = Join-Path $InstallDir "session_stats.json"
+$HistoryCsvFile = Join-Path $InstallDir "telemetry_history.csv"
+$ResetStatsFlag = Join-Path $InstallDir "reset_stats.flag"
 $StopFlagFile   = Join-Path $InstallDir "stop.flag"
 $ProcessStartUtc = (Get-Process -Id $PID).StartTime.ToUniversalTime()
 
@@ -554,6 +557,14 @@ public sealed class SystemEventShieldV1 : IDisposable {
     private static extern bool WTSQuerySessionInformationW(IntPtr hServer, uint sessionId, int wtsInfoClass, out IntPtr ppBuffer, out uint pBytesReturned);
     [DllImport("wtsapi32.dll")]
     private static extern void WTSFreeMemory(IntPtr pMemory);
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint CM_Get_Device_ID_List_SizeW(out uint pulLen, string pszFilter, uint ulFlags);
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint CM_Get_Device_ID_ListW(string pszFilter, char[] Buffer, uint BufferLen, uint ulFlags);
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint CM_Locate_DevNodeW(out uint pdnDevInst, string pDeviceID, uint ulFlags);
+    [DllImport("cfgmgr32.dll")]
+    private static extern uint CM_Get_DevNode_Status(out uint pulStatus, out uint pulProblemNumber, uint dnDevInst, uint ulFlags);
 
     private const uint DEVICE_NOTIFY_CALLBACK = 2;
     private const uint PBT_APMSUSPEND         = 0x0004;
@@ -656,6 +667,33 @@ public sealed class SystemEventShieldV1 : IDisposable {
         } catch { }
     }
 
+    // Session-0-safe PnP Monitor check (<0.2 ms, 0 EC calls, 0 User32/GDI):
+    // Returns true when an external display/TV (HDMI/DP/USB-C) is active so lid open/close in clamshell
+    // gaming never forces an unnecessary EC pause (PBT_APMSUSPEND still protects if lid policy is Sleep).
+    private static bool HasExternalDisplayConnected() {
+        try {
+            const string monClass = "{4d36e96e-e325-11ce-bfc1-08002be10318}";
+            uint len;
+            // 0x00000300 = CM_GETIDLIST_FILTER_CLASS (0x200) | CM_GETIDLIST_FILTER_PRESENT (0x100)
+            if (CM_Get_Device_ID_List_SizeW(out len, monClass, 0x00000300) != 0 || len == 0) return false;
+            char[] buf = new char[len];
+            if (CM_Get_Device_ID_ListW(monClass, buf, len, 0x00000300) != 0) return false;
+            int startedCount = 0;
+            bool anyRemovableStarted = false;
+            string[] ids = new string(buf).Split(new char[] { '\0' }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (string id in ids) {
+                uint inst, st, prob;
+                if (CM_Locate_DevNodeW(out inst, id, 0) == 0 && CM_Get_DevNode_Status(out st, out prob, inst, 0) == 0) {
+                    if ((st & 0x00000008) != 0 && prob == 0) { // DN_STARTED && no device problem
+                        startedCount++;
+                        if ((st & 0x00004000) != 0) anyRemovableStarted = true; // DN_REMOVABLE (external HDMI/DP/TV)
+                    }
+                }
+            }
+            return (startedCount >= 2) || anyRemovableStarted;
+        } catch { return false; }
+    }
+
     private void TriggerPauseLocked(int durationMs, string reason) {
         long target = _sw.ElapsedMilliseconds + durationMs;
         if (target > _pauseUntilMs) {
@@ -725,7 +763,12 @@ public sealed class SystemEventShieldV1 : IDisposable {
                             _lastLid = val;
                         } else if (val != _lastLid) {
                             _lastLid = val;
-                            TriggerPauseLocked(3500, (val == 0) ? "Lid Closed" : "Lid Opened");
+                            // Skip Lid pause when playing on an external monitor/TV (clamshell mode):
+                            // WaitEcPortQuiet(40) handles the brief ~50ms _LID SCI safely, and PBT_APMSUSPEND
+                            // still triggers full pause automatically if Windows Lid Close Action is Sleep.
+                            if (!HasExternalDisplayConnected()) {
+                                TriggerPauseLocked(1500, (val == 0) ? "Lid Closed" : "Lid Opened");
+                            }
                         }
                     } else if (pg == GuidAcDc && dlen >= 4) {
                         int val = Marshal.ReadInt32(setting, 20);
@@ -877,6 +920,8 @@ public struct PowerTelemetrySample {
     public int DgpuUtilPct;
     public int DgpuTempC;
     public bool DgpuAwake;
+    public double CpuTempC;
+    public bool HasCpuTemp;
     public double CpuPercent;
     public bool AcOnline;
     public bool BatteryCharging;
@@ -981,6 +1026,9 @@ public sealed class SystemPowerTelemetryV1 : IDisposable {
     private IntPtr _cntApu = IntPtr.Zero;
     private IntPtr _cntPkg = IntPtr.Zero;
     private IntPtr _cntTotal = IntPtr.Zero;
+    private IntPtr _cntTz01 = IntPtr.Zero;
+    private IntPtr _cntTz00 = IntPtr.Zero;
+    private IntPtr _cntThrm = IntPtr.Zero;
     private IntPtr _nvmlMod = IntPtr.Zero;
     private bool _nvmlInited = false;
     private bool _nvmlUnavailable = false;
@@ -1004,6 +1052,7 @@ public sealed class SystemPowerTelemetryV1 : IDisposable {
     private double _cachedApuW = -1.0;
     private double _cachedPkgW = -1.0;
     private double _cachedTotalW = -1.0;
+    private double _cachedCpuTempC = -1.0;
     private bool _hasValidEnergyReading = false;
     private int _zeroPdhStreak = 0;
 
@@ -1032,10 +1081,24 @@ public sealed class SystemPowerTelemetryV1 : IDisposable {
             if (PdhAddEnglishCounterW(_pdhQuery, @"\Energy Meter(Apu Power)\Power", IntPtr.Zero, out c) == 0) _cntApu = c;
             if (PdhAddEnglishCounterW(_pdhQuery, @"\Energy Meter(RAPL_Package0_PKG)\Power", IntPtr.Zero, out c) == 0) _cntPkg = c;
             if (PdhAddEnglishCounterW(_pdhQuery, @"\Energy Meter(_Total)\Power", IntPtr.Zero, out c) == 0) _cntTotal = c;
-            if (_cntApu != IntPtr.Zero || _cntPkg != IntPtr.Zero || _cntTotal != IntPtr.Zero) {
+            if (PdhAddEnglishCounterW(_pdhQuery, @"\Thermal Zone Information(\_TZ.TZ01)\Temperature", IntPtr.Zero, out c) == 0) _cntTz01 = c;
+            if (PdhAddEnglishCounterW(_pdhQuery, @"\Thermal Zone Information(\_TZ.TZ00)\Temperature", IntPtr.Zero, out c) == 0) _cntTz00 = c;
+            if (PdhAddEnglishCounterW(_pdhQuery, @"\Thermal Zone Information(\_TZ.THRM)\Temperature", IntPtr.Zero, out c) == 0) _cntThrm = c;
+            if (_cntApu != IntPtr.Zero || _cntPkg != IntPtr.Zero || _cntTotal != IntPtr.Zero || _cntTz01 != IntPtr.Zero || _cntTz00 != IntPtr.Zero || _cntThrm != IntPtr.Zero) {
                 PdhCollectQueryData(_pdhQuery);
             }
         } catch { }
+    }
+
+    private double TryReadThermalC(IntPtr cnt) {
+        if (cnt == IntPtr.Zero) return -1.0;
+        uint t;
+        PDH_FMT_COUNTERVALUE v;
+        if (PdhGetFormattedCounterValue(cnt, PDH_FMT_DOUBLE, out t, out v) == 0 && (v.CStatus == 0 || v.CStatus == 1)) {
+            double c = v.doubleValue - 273.15;
+            if (c > 5.0 && c < 130.0) return c;
+        }
+        return -1.0;
     }
 
     private void FindNvidiaDevNode() {
@@ -1139,9 +1202,12 @@ public sealed class SystemPowerTelemetryV1 : IDisposable {
         PowerTelemetrySample s = new PowerTelemetrySample();
         s.ApuWatts = -1.0;
         s.CpuPkgWatts = -1.0;
+        s.CpuTempC = -1.0;
         s.BatteryPercent = -1;
 
-        if (_pdhQuery != IntPtr.Zero && (_cntApu != IntPtr.Zero || _cntPkg != IntPtr.Zero || _cntTotal != IntPtr.Zero)) {
+        bool hasAnyEnergy = (_cntApu != IntPtr.Zero || _cntPkg != IntPtr.Zero || _cntTotal != IntPtr.Zero);
+        bool hasAnyPdh    = hasAnyEnergy || _cntTz01 != IntPtr.Zero || _cntTz00 != IntPtr.Zero || _cntThrm != IntPtr.Zero;
+        if (_pdhQuery != IntPtr.Zero && hasAnyPdh) {
             long nowMs = _pdhSw.ElapsedMilliseconds;
             if ((nowMs - _lastPdhMs) >= 350) {
                 _lastPdhMs = nowMs;
@@ -1166,7 +1232,7 @@ public sealed class SystemPowerTelemetryV1 : IDisposable {
                         if (rawTot >= 0.0) _cachedTotalW = rawTot;
                         _hasValidEnergyReading = true;
                         _zeroPdhStreak = 0;
-                    } else {
+                    } else if (hasAnyEnergy) {
                         _zeroPdhStreak++;
                         if (_zeroPdhStreak >= 3) {
                             if (rawApu >= 0.0) _cachedApuW = rawApu;
@@ -1174,10 +1240,15 @@ public sealed class SystemPowerTelemetryV1 : IDisposable {
                             if (rawTot >= 0.0) _cachedTotalW = rawTot;
                         }
                     }
+                    double tc = TryReadThermalC(_cntTz01);
+                    if (tc < 0.0) tc = TryReadThermalC(_cntTz00);
+                    if (tc < 0.0) tc = TryReadThermalC(_cntThrm);
+                    if (tc > 0.0) _cachedCpuTempC = tc;
                 }
             }
             s.ApuWatts = _cachedApuW;
             s.CpuPkgWatts = (_cachedPkgW >= 0.0) ? _cachedPkgW : _cachedTotalW;
+            if (_cachedCpuTempC > 0.0) { s.CpuTempC = _cachedCpuTempC; s.HasCpuTemp = true; }
         }
         s.HasEnergyMeter = HasEnergyMeter;
         double maxCpuW = Math.Max(s.ApuWatts, s.CpuPkgWatts);
@@ -1743,6 +1814,393 @@ function Test-SmartDemandHold {
     return $false
 }
 
+function Get-EffectiveCooldownMs {
+    param([PowerTelemetrySample]$Sample, [hashtable]$Config)
+    $baseMs = $Config.IdleCooldownSec * 1000
+    # Adaptive in-game grace: while a 3D game/emulator is still actively rendering in a menu/cutscene
+    # (dGPU >= 22W AND EstDC >= 72W), extend cooldown to 20s to avoid dozens of Eco<->Active flaps.
+    # Closing the game (dGPU < 22W or EstDC < 72W) still drops to EcoStandby in 5s flat!
+    if ($Sample.DgpuAwake -and $Sample.DgpuWatts -ge 22.0 -and $Sample.EstimatedDcWatts -ge 72.0) {
+        return [Math]::Max($baseMs, 20000)
+    }
+    return $baseMs
+}
+
+function New-StatsBucket {
+    return @{ Count = 0; Min = [double]::PositiveInfinity; Max = [double]::NegativeInfinity; Sum = 0.0; PeakUtc = "" }
+}
+
+function Add-StatsVal {
+    param([hashtable]$Bucket, [double]$Val, [string]$NowUtc = "")
+    $Bucket.Count++
+    if ($Val -lt $Bucket.Min) { $Bucket.Min = $Val }
+    if ($Val -gt $Bucket.Max) {
+        $Bucket.Max = $Val
+        if ($NowUtc) { $Bucket.PeakUtc = $NowUtc }
+    }
+    $Bucket.Sum += $Val
+}
+
+function Convert-StatsBucket {
+    param([hashtable]$Bucket)
+    if ($Bucket.Count -le 0) {
+        return [ordered]@{ Samples = 0; Min = $null; Avg = $null; Max = $null; PeakUtc = "" }
+    }
+    return [ordered]@{
+        Samples = $Bucket.Count
+        Min     = [Math]::Round($Bucket.Min, 2)
+        Avg     = [Math]::Round(($Bucket.Sum / $Bucket.Count), 2)
+        Max     = [Math]::Round($Bucket.Max, 2)
+        PeakUtc = $Bucket.PeakUtc
+    }
+}
+
+function New-StatsTracker {
+    param([PowerTelemetrySample]$InitialSample, [long]$NowMonoMs)
+    $nowUtc = [DateTime]::UtcNow.ToString("o")
+    $nowLoc = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+    $initRem = if ($InitialSample.RemainingCapacityMwh -gt 0) { [uint32]$InitialSample.RemainingCapacityMwh } else { [uint32]0 }
+    $initPct = if ($InitialSample.BatteryPercent -ge 0) { [int]$InitialSample.BatteryPercent } else { -1 }
+    return @{
+        StartedUtc         = $nowUtc
+        StartedLocal       = $nowLoc
+        LastSampleMonoMs   = $NowMonoMs - 1000L
+        LastFlushMonoMs    = $NowMonoMs
+        LastCsvMonoMs      = $NowMonoMs
+        TimeActiveSec      = 0.0
+        TimeEcoStandbySec  = 0.0
+        TimeStandbySec     = 0.0
+        TimeEventPausedSec = 0.0
+        Apu                = (New-StatsBucket)
+        Dgpu               = (New-StatsBucket)
+        Silicon            = (New-StatsBucket)
+        SysDc              = (New-StatsBucket)
+        EstDc              = (New-StatsBucket)
+        ActApu             = (New-StatsBucket)
+        ActDgpu            = (New-StatsBucket)
+        ActSilicon         = (New-StatsBucket)
+        ActSysDc           = (New-StatsBucket)
+        ActEstDc           = (New-StatsBucket)
+        GpuTemp            = (New-StatsBucket)
+        CpuTemp            = (New-StatsBucket)
+        PeakSiliconLocal   = ""
+        PeakSiliconDetail  = ""
+        WasAcOnline        = [bool]$InitialSample.AcOnline
+        StartBattPct       = $initPct
+        MinBattPctAc       = if ($InitialSample.AcOnline) { $initPct } else { -1 }
+        CurBattPct         = $initPct
+        StartRemMwh        = $initRem
+        PeakRemMwhAc       = if ($InitialSample.AcOnline) { $initRem } else { [uint32]0 }
+        MinRemMwhAc        = if ($InitialSample.AcOnline) { $initRem } else { [uint32]0 }
+        CurRemMwh          = $initRem
+        MaxCapMwh          = [uint32]$InitialSample.MaxCapacityMwh
+        MaxMwhDropAc       = [uint32]0
+        EverDrainedAc      = $false
+        PeakDrainW         = 0.0
+        DrainEventsCount   = 0
+        TotalDrainSec      = 0.0
+        MaxChargeW         = 0.0
+        LastDrainLogMonoMs = -60000L
+        LastLoggedDropMwh  = [uint32]0
+        DrainLog           = New-Object System.Collections.ArrayList
+        PrevSiliconW       = -1.0
+        PrevChargeW        = -1.0
+        MinBuf             = @{
+            Apu = (New-StatsBucket); Dgpu = (New-StatsBucket); Silicon = (New-StatsBucket)
+            SysDc = (New-StatsBucket); EstDc = (New-StatsBucket)
+            GpuTemp = (New-StatsBucket); CpuTemp = (New-StatsBucket)
+            MaxMwhDrop = [uint32]0
+        }
+    }
+}
+
+function Flush-DaemonStats {
+    param([hashtable]$Tracker, [string]$CurrentState, [string]$CurrentDetail)
+    if ($DiagnosticOnly -or ($null -eq $Tracker)) { return }
+    try {
+        $shCount = if ($null -ne $eventShield) { $eventShield.PauseEventCount } else { 0 }
+        $totalSec = [Math]::Max(1.0, $Tracker.TimeActiveSec + $Tracker.TimeEcoStandbySec + $Tracker.TimeStandbySec + $Tracker.TimeEventPausedSec)
+        $drainArr = if ($Tracker.DrainLog -and $Tracker.DrainLog.Count -gt 0) { $Tracker.DrainLog.ToArray() } else { @() }
+        $obj = [ordered]@{
+            Version            = $ScriptVersion
+            Pid                = $PID
+            Model              = $variantInfo.Model
+            Variant            = if ($variantInfo.Variant) { $variantInfo.Variant } else { "UNKNOWN" }
+            Profile            = $cfg.Profile
+            TargetWord         = ("0x{0:X4}" -f $cfg.TargetWord)
+            Mode               = $cfg.Mode
+            CurrentState       = $CurrentState
+            CurrentDetail      = $CurrentDetail
+            StartedUtc         = $Tracker.StartedUtc
+            StartedLocal       = $Tracker.StartedLocal
+            LastUpdatedUtc     = [DateTime]::UtcNow.ToString("o")
+            LastUpdatedLocal   = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+            UptimeSec          = [Math]::Round($totalSec, 1)
+            TimeActiveSec      = [Math]::Round($Tracker.TimeActiveSec, 1)
+            TimeEcoStandbySec  = [Math]::Round($Tracker.TimeEcoStandbySec, 1)
+            TimeStandbySec     = [Math]::Round($Tracker.TimeStandbySec, 1)
+            TimeEventPausedSec = [Math]::Round($Tracker.TimeEventPausedSec, 1)
+            PowerOverall       = [ordered]@{
+                ApuW     = (Convert-StatsBucket $Tracker.Apu)
+                DgpuW    = (Convert-StatsBucket $Tracker.Dgpu)
+                SiliconW = (Convert-StatsBucket $Tracker.Silicon)
+                SysDcW   = (Convert-StatsBucket $Tracker.SysDc)
+                EstDcW   = (Convert-StatsBucket $Tracker.EstDc)
+            }
+            PowerActive        = [ordered]@{
+                ApuW     = (Convert-StatsBucket $Tracker.ActApu)
+                DgpuW    = (Convert-StatsBucket $Tracker.ActDgpu)
+                SiliconW = (Convert-StatsBucket $Tracker.ActSilicon)
+                SysDcW   = (Convert-StatsBucket $Tracker.ActSysDc)
+                EstDcW   = (Convert-StatsBucket $Tracker.ActEstDc)
+            }
+            PeakSiliconLocal   = $Tracker.PeakSiliconLocal
+            PeakSiliconDetail  = $Tracker.PeakSiliconDetail
+            Temperatures       = [ordered]@{
+                GpuTempC = (Convert-StatsBucket $Tracker.GpuTemp)
+                CpuTempC = (Convert-StatsBucket $Tracker.CpuTemp)
+            }
+            Battery            = [ordered]@{
+                StartPct       = $Tracker.StartBattPct
+                MinPctAc       = $Tracker.MinBattPctAc
+                CurPct         = $Tracker.CurBattPct
+                StartRemMwh    = $Tracker.StartRemMwh
+                PeakRemMwhAc   = $Tracker.PeakRemMwhAc
+                MinRemMwhAc    = $Tracker.MinRemMwhAc
+                CurRemMwh      = $Tracker.CurRemMwh
+                MaxCapMwh      = $Tracker.MaxCapMwh
+                MaxMwhDropAc   = $Tracker.MaxMwhDropAc
+                EverDrainedAc  = $Tracker.EverDrainedAc
+                PeakDrainW     = [Math]::Round($Tracker.PeakDrainW, 2)
+                DrainEvents    = $Tracker.DrainEventsCount
+                TotalDrainSec  = [Math]::Round($Tracker.TotalDrainSec, 1)
+                MaxChargeW     = [Math]::Round($Tracker.MaxChargeW, 2)
+                DrainLog       = $drainArr
+            }
+            Counters           = [ordered]@{
+                SmartWakes         = $smartWakeCount
+                Reapplies          = $reapplyCount
+                PhaseQuietMs       = $phaseQuietMs
+                ShieldPauses       = $shCount
+                RecoveredGlitches  = $recoveredGlitchCount
+                WriteVerifyRetries = $writeVerifyRetries
+            }
+        }
+        $json = $obj | ConvertTo-Json -Depth 5
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        $tmpStats = $StatsFile + ".tmp"
+        [System.IO.File]::WriteAllText($tmpStats, $json, $utf8NoBom)
+        Move-Item -Path $tmpStats -Destination $StatsFile -Force -ErrorAction SilentlyContinue
+    } catch { }
+}
+
+function Append-HistoryCsvRow {
+    param([hashtable]$Tracker, [string]$StateLabel, [PowerTelemetrySample]$Sample)
+    if ($DiagnosticOnly -or ($null -eq $Tracker)) { return }
+    try {
+        $mb = $Tracker.MinBuf
+        if ($mb.EstDc.Count -le 0) { return }
+        if ((Test-Path $HistoryCsvFile) -and ((Get-Item $HistoryCsvFile).Length -gt 524288)) {
+            $oldCsv = Join-Path $InstallDir "telemetry_history.old.csv"
+            Move-Item -Path $HistoryCsvFile -Destination $oldCsv -Force -ErrorAction SilentlyContinue
+        }
+        if (-not (Test-Path $HistoryCsvFile)) {
+            $hdr = "Timestamp,State,Profile,ApuAvgW,ApuMaxW,DgpuAvgW,DgpuMaxW,SilMaxW,SysDcMaxW,EstDcAvgW,EstDcMaxW,GpuMaxC,CpuMaxC,BattPct,RemMwh,BattRateW,MwhDropAc,Reapplies,ShieldPauses"
+            Set-Content -Path $HistoryCsvFile -Value $hdr -Encoding ASCII -Force
+        }
+        $inv = [System.Globalization.CultureInfo]::InvariantCulture
+        $apuAvg = if ($mb.Apu.Count -gt 0)     { $mb.Apu.Sum / $mb.Apu.Count }         else { 0.0 }
+        $apuMax = if ($mb.Apu.Count -gt 0)     { $mb.Apu.Max }                         else { 0.0 }
+        $gpuAvg = if ($mb.Dgpu.Count -gt 0)    { $mb.Dgpu.Sum / $mb.Dgpu.Count }       else { 0.0 }
+        $gpuMax = if ($mb.Dgpu.Count -gt 0)    { $mb.Dgpu.Max }                        else { 0.0 }
+        $silMax = if ($mb.Silicon.Count -gt 0) { $mb.Silicon.Max }                     else { 0.0 }
+        $sysMax = if ($mb.SysDc.Count -gt 0)   { $mb.SysDc.Max }                       else { 0.0 }
+        $dcAvg  = if ($mb.EstDc.Count -gt 0)   { $mb.EstDc.Sum / $mb.EstDc.Count }     else { 0.0 }
+        $dcMax  = if ($mb.EstDc.Count -gt 0)   { $mb.EstDc.Max }                       else { 0.0 }
+        $gTemp  = if ($mb.GpuTemp.Count -gt 0) { $mb.GpuTemp.Max }                     else { 0.0 }
+        $cTemp  = if ($mb.CpuTemp.Count -gt 0) { $mb.CpuTemp.Max }                     else { 0.0 }
+        $shCnt  = if ($null -ne $eventShield)  { $eventShield.PauseEventCount }        else { 0 }
+        $tsLoc  = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+        $row = [string]::Format($inv, "{0},{1},{2},{3:F1},{4:F1},{5:F1},{6:F1},{7:F1},{8:F1},{9:F1},{10:F1},{11:F1},{12:F1},{13},{14},{15:F2},{16},{17},{18}",
+            $tsLoc, $StateLabel, $cfg.Profile, $apuAvg, $apuMax, $gpuAvg, $gpuMax, $silMax, $sysMax, $dcAvg, $dcMax,
+            $gTemp, $cTemp, $Sample.BatteryPercent, $Sample.RemainingCapacityMwh, $Sample.BatteryRateWatts,
+            $mb.MaxMwhDrop, $reapplyCount, $shCnt)
+        Add-Content -Path $HistoryCsvFile -Value $row -Encoding ASCII -ErrorAction SilentlyContinue
+    } catch { }
+    $Tracker.MinBuf = @{
+        Apu = (New-StatsBucket); Dgpu = (New-StatsBucket); Silicon = (New-StatsBucket)
+        SysDc = (New-StatsBucket); EstDc = (New-StatsBucket)
+        GpuTemp = (New-StatsBucket); CpuTemp = (New-StatsBucket)
+        MaxMwhDrop = [uint32]0
+    }
+}
+
+function Record-StatsSample {
+    param(
+        [hashtable]$Tracker,
+        [PowerTelemetrySample]$Sample,
+        [string]$StateName,
+        [string]$StateDetail = "",
+        [long]$NowMonoMs
+    )
+    if ($DiagnosticOnly -or ($null -eq $Tracker)) { return }
+    $elapsedMs = $NowMonoMs - $Tracker.LastSampleMonoMs
+    if ($elapsedMs -lt 950) { return }
+    $dtSec = [Math]::Min(5.0, [Math]::Max(0.2, ($elapsedMs / 1000.0)))
+    $Tracker.LastSampleMonoMs = $NowMonoMs
+
+    switch ($StateName) {
+        "Active"      { $Tracker.TimeActiveSec      += $dtSec }
+        "EcoStandby"  { $Tracker.TimeEcoStandbySec  += $dtSec }
+        "EventPaused" { $Tracker.TimeEventPausedSec += $dtSec }
+        default       { $Tracker.TimeStandbySec     += $dtSec }
+    }
+
+    $nowUtc = [DateTime]::UtcNow.ToString("o")
+    $nowLoc = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+
+    # Apply same DPM stale-charge clamp as -Action Power so Est. DC stats never log fake +42W stale spikes
+    $siliconW = $Sample.SocWatts + $Sample.DgpuWatts
+    $effChargeW = $Sample.ChargeWatts
+    $chargeStale = ($Tracker.PrevSiliconW -ge 0.0 -and $Sample.ChargeWatts -gt 5.0 -and ([Math]::Abs($Sample.ChargeWatts - $Tracker.PrevChargeW) -lt 0.05) -and (($siliconW - $Tracker.PrevSiliconW) -ge 20.0))
+    $silOverhead = 15.0 + $(if ($siliconW -gt 60.0) { ($siliconW - 60.0) * 0.06 } else { 0.0 })
+    $sysDcW      = $siliconW + $silOverhead
+    $capW        = ([double]$cfg.TargetWord * 2.0 * 19.5) / 1000.0
+    if ($effChargeW -gt 0.5 -and (-not $Sample.BatteryDischarging)) {
+        $headroomW = [Math]::Max(0.0, ($capW - $sysDcW) / 1.06)
+        if ($chargeStale -or ($effChargeW -gt ($headroomW + 1.0))) {
+            $effChargeW = [Math]::Min($effChargeW, $headroomW)
+        }
+    }
+    $Tracker.PrevSiliconW = $siliconW
+    $Tracker.PrevChargeW  = $Sample.ChargeWatts
+
+    $cleanMeasW = $siliconW + $effChargeW
+    $cleanOver  = 15.0 + $(if ($cleanMeasW -gt 60.0) { ($cleanMeasW - 60.0) * 0.06 } else { 0.0 })
+    $estDcW     = $cleanMeasW + $cleanOver
+
+    $prevSilMax = $Tracker.Silicon.Max
+    if ($Sample.HasEnergyMeter -or $Sample.SocWatts -gt 0.05) {
+        Add-StatsVal -Bucket $Tracker.Apu -Val $Sample.SocWatts -NowUtc $nowUtc
+        Add-StatsVal -Bucket $Tracker.MinBuf.Apu -Val $Sample.SocWatts
+        if ($StateName -eq "Active") { Add-StatsVal -Bucket $Tracker.ActApu -Val $Sample.SocWatts -NowUtc $nowUtc }
+    }
+    if ($Sample.HasNvml -or (-not $Sample.DgpuAwake)) {
+        Add-StatsVal -Bucket $Tracker.Dgpu -Val $Sample.DgpuWatts -NowUtc $nowUtc
+        Add-StatsVal -Bucket $Tracker.MinBuf.Dgpu -Val $Sample.DgpuWatts
+        if ($StateName -eq "Active") { Add-StatsVal -Bucket $Tracker.ActDgpu -Val $Sample.DgpuWatts -NowUtc $nowUtc }
+    }
+    Add-StatsVal -Bucket $Tracker.Silicon -Val $siliconW -NowUtc $nowUtc
+    Add-StatsVal -Bucket $Tracker.SysDc   -Val $sysDcW   -NowUtc $nowUtc
+    Add-StatsVal -Bucket $Tracker.EstDc   -Val $estDcW   -NowUtc $nowUtc
+    Add-StatsVal -Bucket $Tracker.MinBuf.Silicon -Val $siliconW
+    Add-StatsVal -Bucket $Tracker.MinBuf.SysDc   -Val $sysDcW
+    Add-StatsVal -Bucket $Tracker.MinBuf.EstDc   -Val $estDcW
+    if ($StateName -eq "Active") {
+        Add-StatsVal -Bucket $Tracker.ActSilicon -Val $siliconW -NowUtc $nowUtc
+        Add-StatsVal -Bucket $Tracker.ActSysDc   -Val $sysDcW   -NowUtc $nowUtc
+        Add-StatsVal -Bucket $Tracker.ActEstDc   -Val $estDcW   -NowUtc $nowUtc
+    }
+
+    if ($siliconW -gt $prevSilMax) {
+        $invLoc = [System.Globalization.CultureInfo]::InvariantCulture
+        $Tracker.PeakSiliconLocal = $nowLoc
+        $gStr = if ($Sample.HasNvml -and $Sample.DgpuTempC -gt 0) { "$($Sample.DgpuTempC)C" } else { "N/A" }
+        $cStr = if ($Sample.HasCpuTemp -and $Sample.CpuTempC -gt 0) { [string]::Format($invLoc, "{0:F1}C", $Sample.CpuTempC) } else { "N/A" }
+        $Tracker.PeakSiliconDetail = [string]::Format($invLoc, "APU {0:F1}W + dGPU {1:F1}W | GPU {2} / CPU {3}", $Sample.SocWatts, $Sample.DgpuWatts, $gStr, $cStr)
+    }
+
+    if ($Sample.HasNvml -and $Sample.DgpuAwake -and $Sample.DgpuTempC -gt 0) {
+        Add-StatsVal -Bucket $Tracker.GpuTemp -Val ([double]$Sample.DgpuTempC) -NowUtc $nowUtc
+        Add-StatsVal -Bucket $Tracker.MinBuf.GpuTemp -Val ([double]$Sample.DgpuTempC)
+    }
+    if ($Sample.HasCpuTemp -and $Sample.CpuTempC -gt 0.0) {
+        Add-StatsVal -Bucket $Tracker.CpuTemp -Val $Sample.CpuTempC -NowUtc $nowUtc
+        Add-StatsVal -Bucket $Tracker.MinBuf.CpuTemp -Val $Sample.CpuTempC
+    }
+
+    # Battery & True mWh AC Drain Audit
+    if ($Sample.BatteryPercent -ge 0) { $Tracker.CurBattPct = $Sample.BatteryPercent }
+    if ($Sample.RemainingCapacityMwh -gt 0) { $Tracker.CurRemMwh = [uint32]$Sample.RemainingCapacityMwh }
+    if ($Sample.MaxCapacityMwh -gt 0) { $Tracker.MaxCapMwh = [uint32]$Sample.MaxCapacityMwh }
+    if ($effChargeW -gt $Tracker.MaxChargeW) { $Tracker.MaxChargeW = $effChargeW }
+
+    $drainAlertNow = $false
+    if ($Sample.AcOnline) {
+        if (-not $Tracker.WasAcOnline) {
+            # Re-plugged AC: reset AC capacity baseline so prior on-battery discharge isn't blamed on AC
+            $Tracker.PeakRemMwhAc = [uint32]$Sample.RemainingCapacityMwh
+            $Tracker.LastLoggedDropMwh = [uint32]0
+        }
+        $Tracker.WasAcOnline = $true
+
+        if ($Sample.BatteryPercent -ge 0) {
+            if ($Tracker.StartBattPct -lt 0) { $Tracker.StartBattPct = $Sample.BatteryPercent }
+            if ($Tracker.MinBattPctAc -lt 0 -or $Sample.BatteryPercent -lt $Tracker.MinBattPctAc) { $Tracker.MinBattPctAc = $Sample.BatteryPercent }
+        }
+        if ($Sample.RemainingCapacityMwh -gt 0) {
+            if ($Tracker.StartRemMwh -eq 0) { $Tracker.StartRemMwh = [uint32]$Sample.RemainingCapacityMwh }
+            if ($Sample.RemainingCapacityMwh -gt $Tracker.PeakRemMwhAc) {
+                $Tracker.PeakRemMwhAc = [uint32]$Sample.RemainingCapacityMwh
+                $Tracker.LastLoggedDropMwh = [uint32]0
+            }
+            if ($Tracker.MinRemMwhAc -eq 0 -or $Sample.RemainingCapacityMwh -lt $Tracker.MinRemMwhAc) {
+                $Tracker.MinRemMwhAc = [uint32]$Sample.RemainingCapacityMwh
+            }
+        }
+
+        $curDrop = if ($Tracker.PeakRemMwhAc -gt $Sample.RemainingCapacityMwh -and $Sample.RemainingCapacityMwh -gt 0) { [uint32]($Tracker.PeakRemMwhAc - $Sample.RemainingCapacityMwh) } else { [uint32]0 }
+        if ($curDrop -gt $Tracker.MaxMwhDropAc) { $Tracker.MaxMwhDropAc = $curDrop }
+        if ($curDrop -gt $Tracker.MinBuf.MaxMwhDrop) { $Tracker.MinBuf.MaxMwhDrop = $curDrop }
+
+        $rateDrain = ($Sample.BatteryDischarging -or $Sample.DischargeWatts -ge 0.10)
+        $mwhDrain  = ($curDrop -ge 80)
+        if ($rateDrain) {
+            $Tracker.EverDrainedAc = $true
+            $Tracker.TotalDrainSec += $dtSec
+            if ($Sample.DischargeWatts -gt $Tracker.PeakDrainW) { $Tracker.PeakDrainW = $Sample.DischargeWatts }
+        }
+        if ($mwhDrain) { $Tracker.EverDrainedAc = $true }
+
+        $newDropStep = ($mwhDrain -and ($curDrop -ge ($Tracker.LastLoggedDropMwh + 80)))
+        if (($rateDrain -and (($NowMonoMs - $Tracker.LastDrainLogMonoMs) -ge 15000)) -or $newDropStep) {
+            $Tracker.DrainEventsCount++
+            $Tracker.LastDrainLogMonoMs = $NowMonoMs
+            if ($curDrop -gt $Tracker.LastLoggedDropMwh) { $Tracker.LastLoggedDropMwh = $curDrop }
+            $invR = [System.Globalization.CultureInfo]::InvariantCulture
+            $reasonTxt = if ($rateDrain -and $mwhDrain) { [string]::Format($invR, "Rate -{0:F1}W / -{1}mWh", $Sample.DischargeWatts, $curDrop) } elseif ($rateDrain) { [string]::Format($invR, "Rate -{0:F2}W", $Sample.DischargeWatts) } else { [string]::Format($invR, "Cap -{0}mWh", $curDrop) }
+            $stLbl = if ($StateDetail) { "$StateName ($StateDetail)" } else { $StateName }
+            $entry = [ordered]@{
+                AtLocal  = $nowLoc
+                Reason   = $reasonTxt
+                BattPct  = $Sample.BatteryPercent
+                RemMwh   = [uint32]$Sample.RemainingCapacityMwh
+                DrainW   = [Math]::Round($Sample.DischargeWatts, 2)
+                ApuW     = [Math]::Round($Sample.SocWatts, 1)
+                DgpuW    = [Math]::Round($Sample.DgpuWatts, 1)
+                EstDcW   = [Math]::Round($estDcW, 1)
+                GpuTempC = $Sample.DgpuTempC
+                CpuTempC = if ($Sample.HasCpuTemp) { [Math]::Round($Sample.CpuTempC, 1) } else { -1.0 }
+                State    = $stLbl
+            }
+            [void]$Tracker.DrainLog.Add($entry)
+            while ($Tracker.DrainLog.Count -gt 15) { $Tracker.DrainLog.RemoveAt(0) }
+            $drainAlertNow = $true
+        }
+    } else {
+        $Tracker.WasAcOnline = $false
+    }
+
+    if (($NowMonoMs - $Tracker.LastCsvMonoMs) -ge 60000) {
+        $Tracker.LastCsvMonoMs = $NowMonoMs
+        Append-HistoryCsvRow -Tracker $Tracker -StateLabel $StateName -Sample $Sample
+    }
+    if ($drainAlertNow -or (($NowMonoMs - $Tracker.LastFlushMonoMs) -ge 15000)) {
+        $Tracker.LastFlushMonoMs = $NowMonoMs
+        Flush-DaemonStats -Tracker $Tracker -CurrentState $StateName -CurrentDetail $StateDetail
+    }
+}
+
 function Open-PawnIoWithRetry {
     param([int]$MaxAttempts = 10, [int]$DelayMs = 2000)
     $lastErr = $null
@@ -1967,6 +2425,8 @@ function Invoke-HardwareDiagnostic {
     }
 }
 
+$statsTracker = $null
+
 try {
     # Retry PawnIO open at cold boot (driver service may still be initializing)
     $bootAttempts = if ($DiagnosticOnly) { 3 } else { 10 }
@@ -2042,6 +2502,7 @@ try {
     $smartNoSensorStreak    = 0
     $prevEffectiveDc        = -1.0
     $recoveredGlitchCount   = 0
+    $writeVerifyRetries     = 0
     $wasShieldPaused      = $false
     $lastShieldReason     = ""
     $lastStandbyEc04      = -2
@@ -2049,6 +2510,7 @@ try {
     $knownStockIin        = if ($diag.OnBarrelAc -and $diag.Iin -lt $cfg.TargetWord) { [uint16]$diag.Iin } else { [uint16]0 }
     $allowDowngradeUntil  = if ($diag.OnBarrelAc -and $diag.Iin -gt $cfg.TargetWord -and $diag.Iin -le $MaxSafeTarget) { [uint16]$diag.Iin } else { [uint16]0 }
     $logNextEnforce       = $true
+    $statsTracker         = New-StatsTracker -InitialSample $initTele -NowMonoMs $monoSw.ElapsedMilliseconds
 
     if (-not $diag.OnBarrelAc) {
         $state = "Standby"
@@ -2067,11 +2529,19 @@ try {
         $lastHighLoadMonoMs = $monoSw.ElapsedMilliseconds
         Publish-DaemonState -StateName "Active" -Detail ("Enforcing " + $cfg.Profile) -PawnIoOpen $true
     }
+    Flush-DaemonStats -Tracker $statsTracker -CurrentState $state -CurrentDetail ("Initialized " + $cfg.Profile)
 
     while ($true) {
         if (Test-StopRequested) {
             Write-Log "Stop signal received. Shutting down daemon cleanly."
             break
+        }
+        if (Test-Path $ResetStatsFlag) {
+            Remove-Item -Path $ResetStatsFlag -Force -ErrorAction SilentlyContinue
+            $rstTele = $telemetry.Sample()
+            $statsTracker = New-StatsTracker -InitialSample $rstTele -NowMonoMs $monoSw.ElapsedMilliseconds
+            Write-Log "Session stats reset by user (reset_stats.flag)."
+            Flush-DaemonStats -Tracker $statsTracker -CurrentState $state -CurrentDetail "Stats Reset"
         }
 
         $nowWallUtc = [DateTime]::UtcNow
@@ -2103,6 +2573,8 @@ try {
                     Write-Log ("EVENT SHIELD PAUSE: {0} (pausing {1:F1}s, PawnIO CLOSED -> 0 EC traffic)." -f $shReason, ($shRemMs / 1000.0))
                     Publish-DaemonState -StateName "EventPaused" -Detail $shReason -PhaseQuietMs $phaseQuietMs -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $eventShield.PauseEventCount -PawnIoOpen $false
                 }
+                $shTele = $telemetry.Sample()
+                Record-StatsSample -Tracker $statsTracker -Sample $shTele -StateName "EventPaused" -StateDetail $shReason -NowMonoMs $monoSw.ElapsedMilliseconds
                 Start-Sleep -Milliseconds 200
                 continue
             } elseif ($wasShieldPaused) {
@@ -2244,6 +2716,8 @@ try {
                 Publish-DaemonState -StateName "Standby" -Detail "On Battery (PawnIO CLOSED)" -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $false
             }
             $lastStandbyEc04 = -2
+            $sbTele = $telemetry.Sample()
+            Record-StatsSample -Tracker $statsTracker -Sample $sbTele -StateName "Standby" -StateDetail "On Battery" -NowMonoMs $monoSw.ElapsedMilliseconds
             Start-Sleep -Milliseconds $cfg.StandbyIntervalMs
             continue
         }
@@ -2252,6 +2726,7 @@ try {
         if ($state -eq "EcoStandby") {
             if ($bridge.IsOpen) { $bridge.Dispose() }
             $tele = $telemetry.Sample()
+            Record-StatsSample -Tracker $statsTracker -Sample $tele -StateName "EcoStandby" -StateDetail "Idle / Light Load" -NowMonoMs $monoSw.ElapsedMilliseconds
             $curEffDc = Get-EffectiveDcWatts -Sample $tele
 
             $instantWake   = Test-SmartDemandInstantWake   -Sample $tele -Config $cfg -PrevEffectiveDc $prevEffectiveDc
@@ -2327,6 +2802,8 @@ try {
 
         # --- STANDBY (Battery or USB-C PD) ---
         if ($state -eq "Standby") {
+            $sbPdTele = $telemetry.Sample()
+            Record-StatsSample -Tracker $statsTracker -Sample $sbPdTele -StateName "Standby" -StateDetail "USB-C PD / Non-Barrel" -NowMonoMs $monoSw.ElapsedMilliseconds
             if (-not $bridge.IsOpen) {
                 try {
                     Open-PawnIoWithRetry -MaxAttempts 3 -DelayMs 1000
@@ -2461,11 +2938,13 @@ try {
 
             # Sample native zero-EC telemetry to track fast near-on-demand cooldown in Smart mode
             $activeTele = $telemetry.Sample()
+            Record-StatsSample -Tracker $statsTracker -Sample $activeTele -StateName "Active" -StateDetail ("Enforcing " + $cfg.Profile) -NowMonoMs $monoSw.ElapsedMilliseconds
+            $effCoolMs = Get-EffectiveCooldownMs -Sample $activeTele -Config $cfg
             if (Test-SmartDemandHold -Sample $activeTele -Config $cfg) {
                 $lastHighLoadMonoMs = $monoSw.ElapsedMilliseconds
-            } elseif ($cfg.Mode -eq "Smart" -and (($monoSw.ElapsedMilliseconds - $lastHighLoadMonoMs) -ge ($cfg.IdleCooldownSec * 1000))) {
+            } elseif ($cfg.Mode -eq "Smart" -and (($monoSw.ElapsedMilliseconds - $lastHighLoadMonoMs) -ge $effCoolMs)) {
                 $shCount = if ($null -ne $eventShield) { $eventShield.PauseEventCount } else { 0 }
-                Write-Log ("ECO COOLDOWN: Load stayed low for {0}s (APU={1:F1}W, dGPU={2:F1}W, Batt={3:+0.00;-0.00;0.00}W). Closing PawnIO -> ECO STANDBY (0 EC traffic)." -f $cfg.IdleCooldownSec, $activeTele.SocWatts, $activeTele.DgpuWatts, $activeTele.BatteryRateWatts)
+                Write-Log ("ECO COOLDOWN: Load stayed low for {0}s (APU={1:F1}W, dGPU={2:F1}W, Batt={3:+0.00;-0.00;0.00}W). Closing PawnIO -> ECO STANDBY (0 EC traffic)." -f ([int]($effCoolMs / 1000)), $activeTele.SocWatts, $activeTele.DgpuWatts, $activeTele.BatteryRateWatts)
                 $state = "EcoStandby"
                 $bridge.Dispose()
                 $lastReapplyMonoMs = -1L
@@ -2622,6 +3101,7 @@ try {
                 continue
             } elseif ($tickResult.Action -eq "Reapplied") {
                 $reapplyCount++
+                if ($tickResult.VerifyTries -gt 1) { $writeVerifyRetries += ($tickResult.VerifyTries - 1) }
                 $lastKnownIin = [uint16]$cfg.TargetWord
                 $reapplyNowMs = $monoSw.ElapsedMilliseconds
 
@@ -2699,6 +3179,7 @@ try {
                             }
                         }
                         $qTele = $telemetry.Sample()
+                        Record-StatsSample -Tracker $statsTracker -Sample $qTele -StateName "Active" -StateDetail ("Enforcing " + $cfg.Profile) -NowMonoMs $monoSw.ElapsedMilliseconds
                         $remDropped = ($quietStartRemMwh -gt 0 -and $qTele.RemainingCapacityMwh -gt 0 -and ($qTele.RemainingCapacityMwh + 50) -lt $quietStartRemMwh)
                         if ($qTele.BatteryDischarging -or ($qTele.DischargeWatts -ge 0.15) -or $remDropped) {
                             # Safety net: real battery drain (rate OR mWh capacity drop) -> abort sleep & remember shorter window!
@@ -2707,9 +3188,10 @@ try {
                             while ($resetIntervals.Count -gt 30) { $resetIntervals.RemoveAt(0) }
                             break
                         }
+                        $qCoolMs = Get-EffectiveCooldownMs -Sample $qTele -Config $cfg
                         if (Test-SmartDemandHold -Sample $qTele -Config $cfg) {
                             $lastHighLoadMonoMs = $monoSw.ElapsedMilliseconds
-                        } elseif ($cfg.Mode -eq "Smart" -and (($monoSw.ElapsedMilliseconds - $lastHighLoadMonoMs) -ge ($cfg.IdleCooldownSec * 1000))) {
+                        } elseif ($cfg.Mode -eq "Smart" -and (($monoSw.ElapsedMilliseconds - $lastHighLoadMonoMs) -ge $qCoolMs)) {
                             break
                         }
                         $rem = [int]($quietEndMs - $monoSw.ElapsedMilliseconds)
@@ -2763,6 +3245,9 @@ try {
     Write-Log ("FATAL: " + $_.Exception.Message) "ERROR"
     exit 1
 } finally {
+    if ((-not $DiagnosticOnly) -and ($null -ne $statsTracker)) {
+        try { Flush-DaemonStats -Tracker $statsTracker -CurrentState "Stopped" -CurrentDetail "Daemon Stopped" } catch { }
+    }
     if ($eventShield -ne $null) { $eventShield.Dispose() }
     if ($telemetry -ne $null)   { $telemetry.Dispose() }
     if ($bridge -ne $null)      { $bridge.Dispose() }

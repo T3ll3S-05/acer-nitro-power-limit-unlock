@@ -1,5 +1,5 @@
 # projecthookfix_pawnio.ps1 - Compal EC RAM 0x04 <- 0x08 (180W) or 0x0A (230W) via PawnIO + signed LpcACPIEC module
-# Version: 0.4.3-fork (based on upstream v0.3.0)
+# Version: 0.4.4-fork (based on upstream v0.3.0)
 # Compatible with Windows PowerShell 5.1 AND PowerShell 7+.
 # Run in an elevated shell:
 #   powershell.exe -ExecutionPolicy Bypass -File .\projecthookfix_pawnio.ps1
@@ -24,7 +24,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$ScriptVersion         = "0.4.3-fork"
+$ScriptVersion         = "0.4.4-fork"
 $UpstreamBaseVersion   = "0.3.0"
 $UpstreamRepo          = "Faxcon/acer-nitro-power-limit-unlock"
 

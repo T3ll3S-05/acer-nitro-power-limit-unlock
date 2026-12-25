@@ -1,5 +1,5 @@
 # install_projecthookfix_task.ps1
-# Version: 0.4.3-fork (based on upstream v0.3.0)
+# Version: 0.4.4-fork (based on upstream v0.3.0)
 # Installs projecthookfix_pawnio.ps1 into %ProgramData%\projecthookfix,
 # verifies laptop variant compatibility (Compal ANV16-41), lets user pick 180W (0x08) or 230W (0x0A),
 # hardens folder ACLs, and registers startup/logon/wake (including Modern Standby EventID 507) Scheduled Task.
@@ -25,7 +25,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$ScriptVersion = "0.4.3-fork"
+$ScriptVersion = "0.4.4-fork"
 $taskName      = "ProjectHookFix (PawnIO)"
 $installDir    = Join-Path $env:ProgramData "projecthookfix"
 
