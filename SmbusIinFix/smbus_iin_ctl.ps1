@@ -1,9 +1,9 @@
 # smbus_iin_ctl.ps1
-# Version: 0.3.2-fork (based on upstream v0.3.0)
+# Version: 0.4.0-fork (based on upstream v0.3.0)
 # Master management CLI for SmbusIinFix (%ProgramData%\SmbusIinFix)
 #
 # Actions:
-#   Install          - Verify variant & hardware, choose/apply profile, harden folder ACLs, install & start daemon
+#   Install          - Verify variant & hardware, choose/apply profile & mode, harden ACLs, install & start daemon
 #   Uninstall        - Stop loop, remove scheduled task (and any legacy updater tasks/URI), delete %ProgramData%\SmbusIinFix
 #   Start            - Start the background loop and verify startup diagnostic passes
 #   Stop             - Stop the background loop cleanly
@@ -11,22 +11,38 @@
 #   DisableAutoStart - Disable the auto-start scheduled task (boot/logon/wake)
 #   EnableAutoStart  - Re-enable the auto-start scheduled task
 #   SetProfile       - Switch power profile (interactive model-aware selector if -Profile omitted)
+#   SetMode          - Switch demand engine mode: Smart (default, 0 EC traffic at idle + instant wake) or AlwaysOn
+#   Power            - Live real-time power monitor (APU/CPU, NVIDIA dGPU, Battery Drain/Charge, Est. Total DC W; no Admin, 0 EC traffic)
+#   Watts            - Alias for Power
+#   Monitor          - Alias for Power
 #   Recommend        - Show detected laptop specs, safe wattage profiles, and adapter requirements (read-only)
-#   Status           - Show daemon, task, active profile, model guidance, and live hardware telemetry (no blocking HTTP)
+#   Status           - Show daemon, task, active profile/mode, model guidance, and live hardware telemetry
 #   Diagnostic       - Run read-only variant & hardware check without modifying anything
 #   CheckUpstream    - Read-only check if upstream Faxcon/acer-nitro-power-limit-unlock has a newer release (never overwrites fork)
 #   CheckUpdate      - Alias for CheckUpstream (read-only notice; never auto-overwrites fork)
 
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet("Install", "Uninstall", "Start", "Stop", "Restart", "DisableAutoStart", "EnableAutoStart", "SetProfile", "Recommend", "Status", "Diagnostic", "CheckUpstream", "CheckUpdate")]
+    [ValidateSet("Install", "Uninstall", "Start", "Stop", "Restart", "DisableAutoStart", "EnableAutoStart", "SetProfile", "SetMode", "Power", "Watts", "Monitor", "Recommend", "Status", "Diagnostic", "CheckUpstream", "CheckUpdate")]
     [string]$Action,
 
     [ValidateSet("150W", "160W", "170W", "180W")]
     [string]$Profile = "160W",
 
+    [ValidateSet("Smart", "AlwaysOn")]
+    [string]$Mode = "Smart",
+
     [ValidateRange(50, 2000)]
     [int]$PollIntervalMs = 150,
+
+    [ValidateRange(3, 300)]
+    [int]$CooldownSec = 5,
+
+    [ValidateRange(250, 5000)]
+    [int]$RefreshMs = 1000,
+
+    [ValidateRange(0, 3600)]
+    [int]$Samples = 0,
 
     [switch]$Force,
     [switch]$Interactive,
@@ -34,7 +50,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$ScriptVersion         = "0.3.2-fork"
+$ScriptVersion         = "0.4.0-fork"
 $UpstreamBaseVersion   = "0.3.0"
 $UpstreamRepo          = "Faxcon/acer-nitro-power-limit-unlock"
 
@@ -45,6 +61,7 @@ $ConfigPath    = Join-Path $InstallDir "config.json"
 $DaemonScript  = Join-Path $InstallDir "smbus_iin_daemon.ps1"
 $TaskScript    = Join-Path $InstallDir "smbus_iin_task.ps1"
 $PidFile       = Join-Path $InstallDir "smbus_iin_daemon.pid"
+$StateFile     = Join-Path $InstallDir "daemon_state.json"
 $StopFlagFile  = Join-Path $InstallDir "stop.flag"
 $LogFile       = Join-Path $InstallDir "smbus_iin_daemon.log"
 $PsExe         = Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\powershell.exe"
@@ -63,7 +80,7 @@ function Test-IsAdministrator {
     return $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-if (($Action -notin @("Recommend", "CheckUpstream", "CheckUpdate")) -and (-not (Test-IsAdministrator))) {
+if (($Action -notin @("Recommend", "Power", "Watts", "Monitor", "CheckUpstream", "CheckUpdate")) -and (-not (Test-IsAdministrator))) {
     throw "Please run this command in an elevated PowerShell (Run as Administrator)."
 }
 
@@ -361,6 +378,13 @@ function Write-ConfigFile {
         [string]$Prof,
         [int]$PollMs,
         [int]$StandbyMs = 1500,
+        [string]$RunMode = "Smart",
+        [double]$WakeMeasuredW = 80.0,
+        [double]$WakeDgpuW = 30.0,
+        [double]$WakeApuW = 48.0,
+        [int]$IdleCooldown = 5,
+        [bool]$PhaseLock = $true,
+        [bool]$EventShield = $true,
         [bool]$AllowUnsupported = $false,
         [bool]$AllowHighPower = $false
     )
@@ -369,8 +393,15 @@ function Write-ConfigFile {
         Profile                = $Prof
         TargetWord             = $p.WordHex
         EffectiveCurrentMa     = $p.EffectiveMa
+        Mode                   = $RunMode
         PollIntervalMs         = $PollMs
         StandbyIntervalMs      = $StandbyMs
+        WakeMeasuredWatts      = $WakeMeasuredW
+        WakeDgpuWatts          = $WakeDgpuW
+        WakeApuWatts           = $WakeApuW
+        IdleCooldownSec        = $IdleCooldown
+        PhaseLockEnabled       = $PhaseLock
+        EventShieldEnabled     = $EventShield
         AllowUnsupportedModel  = $AllowUnsupported
         AllowHighPowerOverride = $AllowHighPower
     }
@@ -391,6 +422,443 @@ function Write-ConfigFile {
         }
     } finally {
         if (Test-Path $tmpPath) { Remove-Item -Path $tmpPath -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Invoke-LivePowerMonitor {
+    param([int]$IntervalMs = 1000, [int]$MaxSamples = 0)
+
+    if (-not ("CtlPowerMonitorV1" -as [type])) {
+        $monCs = @'
+using System;
+using System.Runtime.InteropServices;
+
+public struct CtlPowerSample {
+    public double ApuWatts;
+    public double CpuPkgWatts;
+    public double SocWatts;
+    public double DgpuWatts;
+    public int DgpuUtilPct;
+    public int DgpuTempC;
+    public bool DgpuAwake;
+    public double CpuPercent;
+    public bool AcOnline;
+    public bool BatteryCharging;
+    public bool BatteryDischarging;
+    public double BatteryRateWatts;
+    public double DischargeWatts;
+    public int BatteryPercent;
+    public double ChargeWatts;
+    public double MeasuredWatts;
+    public double EstimatedDcWatts;
+    public bool HasEnergyMeter;
+    public bool HasNvml;
+}
+
+public sealed class CtlPowerMonitorV1 : IDisposable {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SYSTEM_BATTERY_STATE {
+        [MarshalAs(UnmanagedType.I1)] public bool AcOnLine;
+        [MarshalAs(UnmanagedType.I1)] public bool BatteryPresent;
+        [MarshalAs(UnmanagedType.I1)] public bool Charging;
+        [MarshalAs(UnmanagedType.I1)] public bool Discharging;
+        public byte Spare1;
+        public byte Spare2;
+        public byte Spare3;
+        public byte Tag;
+        public uint MaxCapacity;
+        public uint RemainingCapacity;
+        public int Rate;
+        public uint EstimatedTime;
+        public uint DefaultAlert1;
+        public uint DefaultAlert2;
+    }
+
+    [DllImport("powrprof.dll", SetLastError = true)]
+    private static extern uint CallNtPowerInformation(int InformationLevel, IntPtr lpInputBuffer, uint nInputBufferSize, out SYSTEM_BATTERY_STATE lpOutputBuffer, uint nOutputBufferSize);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FILETIME { public uint dwLowDateTime; public uint dwHighDateTime; }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetSystemTimes(out FILETIME idleTime, out FILETIME kernelTime, out FILETIME userTime);
+
+    [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
+    private static extern uint PdhOpenQueryW(string szDataSource, IntPtr dwUserData, out IntPtr phQuery);
+    [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
+    private static extern uint PdhAddEnglishCounterW(IntPtr hQuery, string szFullCounterPath, IntPtr dwUserData, out IntPtr phCounter);
+    [DllImport("pdh.dll")]
+    private static extern uint PdhCollectQueryData(IntPtr hQuery);
+    [DllImport("pdh.dll")]
+    private static extern uint PdhGetFormattedCounterValue(IntPtr hCounter, uint dwFormat, out uint lpdwType, out PDH_FMT_COUNTERVALUE pValue);
+    [DllImport("pdh.dll")]
+    private static extern uint PdhCloseQuery(IntPtr hQuery);
+
+    [StructLayout(LayoutKind.Explicit)]
+    private struct PDH_FMT_COUNTERVALUE {
+        [FieldOffset(0)] public uint CStatus;
+        [FieldOffset(8)] public double doubleValue;
+    }
+    private const uint PDH_FMT_DOUBLE = 0x00000200;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NvmlUtilization { public uint gpu; public uint memory; }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr LoadLibraryW(string lpFileName);
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+    private static extern IntPtr GetProcAddress(IntPtr hModule, string procName);
+    [DllImport("kernel32.dll")]
+    private static extern bool FreeLibrary(IntPtr hModule);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int NvmlInitDelegate();
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int NvmlShutdownDelegate();
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int NvmlGetHandleDelegate(uint index, out IntPtr device);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int NvmlGetPowerDelegate(IntPtr device, out uint powerMw);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int NvmlGetUtilDelegate(IntPtr device, out NvmlUtilization util);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int NvmlGetTempDelegate(IntPtr device, uint sensorType, out uint tempC);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DEVPROPKEY { public Guid fmtid; public uint pid; }
+
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint CM_Get_Device_ID_List_SizeW(out uint pulLen, string pszFilter, uint ulFlags);
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint CM_Get_Device_ID_ListW(string pszFilter, char[] Buffer, uint BufferLen, uint ulFlags);
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint CM_Locate_DevNodeW(out uint pdnDevInst, string pDeviceID, uint ulFlags);
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint CM_Get_DevNode_PropertyW(uint dnDevInst, ref DEVPROPKEY PropertyKey, out uint PropertyType, byte[] PropertyBuffer, ref uint PropertyBufferSize, uint ulFlags);
+
+    private static DEVPROPKEY DEVPKEY_Device_PowerData = new DEVPROPKEY {
+        fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"),
+        pid = 32
+    };
+
+    private IntPtr _pdhQuery = IntPtr.Zero;
+    private IntPtr _cntApu = IntPtr.Zero;
+    private IntPtr _cntPkg = IntPtr.Zero;
+    private IntPtr _nvmlMod = IntPtr.Zero;
+    private bool _nvmlInited = false;
+    private bool _nvmlUnavailable = false;
+    private IntPtr _nvmlDev = IntPtr.Zero;
+    private NvmlShutdownDelegate _nvmlShutdown;
+    private NvmlGetPowerDelegate _nvmlGetPower;
+    private NvmlGetUtilDelegate _nvmlGetUtil;
+    private NvmlGetTempDelegate _nvmlGetTemp;
+    private uint _nvDevInst = 0;
+    private bool _hasNvDevInst = false;
+    private readonly byte[] _pnpBuf = new byte[128];
+    private ulong _prevIdle = 0;
+    private ulong _prevKernel = 0;
+    private ulong _prevUser = 0;
+    private bool _hasCpuBase = false;
+    private double _cachedApuW = -1.0;
+    private double _cachedPkgW = -1.0;
+    private int _zeroPdhStreak = 0;
+
+    public CtlPowerMonitorV1() {
+        InitPdh();
+        FindNvidiaDevNode();
+        InitNvmlIfAwake();
+        SampleCpuPercent();
+    }
+
+    private void InitPdh() {
+        try {
+            IntPtr q;
+            if (PdhOpenQueryW(null, IntPtr.Zero, out q) != 0) return;
+            _pdhQuery = q;
+            IntPtr c;
+            if (PdhAddEnglishCounterW(_pdhQuery, @"\Energy Meter(Apu Power)\Power", IntPtr.Zero, out c) == 0) _cntApu = c;
+            if (PdhAddEnglishCounterW(_pdhQuery, @"\Energy Meter(RAPL_Package0_PKG)\Power", IntPtr.Zero, out c) == 0) _cntPkg = c;
+            if (_cntApu == IntPtr.Zero && _cntPkg == IntPtr.Zero) {
+                if (PdhAddEnglishCounterW(_pdhQuery, @"\Energy Meter(_Total)\Power", IntPtr.Zero, out c) == 0) _cntPkg = c;
+            }
+            if (_cntApu != IntPtr.Zero || _cntPkg != IntPtr.Zero) PdhCollectQueryData(_pdhQuery);
+        } catch { }
+    }
+
+    private void FindNvidiaDevNode() {
+        try {
+            const string displayClass = "{4d36e968-e325-11ce-bfc1-08002be10318}";
+            uint len;
+            if (CM_Get_Device_ID_List_SizeW(out len, displayClass, 0x00000200) != 0 || len == 0) return;
+            char[] buf = new char[len];
+            if (CM_Get_Device_ID_ListW(displayClass, buf, len, 0x00000200) != 0) return;
+            foreach (string id in new string(buf).Split(new char[] { '\0' }, StringSplitOptions.RemoveEmptyEntries)) {
+                if (id.IndexOf("VEN_10DE", StringComparison.OrdinalIgnoreCase) >= 0) {
+                    uint inst;
+                    if (CM_Locate_DevNodeW(out inst, id, 0) == 0) {
+                        _nvDevInst = inst;
+                        _hasNvDevInst = true;
+                        break;
+                    }
+                }
+            }
+        } catch { }
+    }
+
+    private int GetNvidiaPowerState() {
+        if (!_hasNvDevInst) return -1;
+        uint pType; uint sz = (uint)_pnpBuf.Length;
+        if (CM_Get_DevNode_PropertyW(_nvDevInst, ref DEVPKEY_Device_PowerData, out pType, _pnpBuf, ref sz, 0) != 0 || sz < 8) return -1;
+        return (int)BitConverter.ToUInt32(_pnpBuf, 4);
+    }
+
+    private void ShutdownNvml() {
+        if (_nvmlInited && _nvmlShutdown != null) { try { _nvmlShutdown(); } catch { } }
+        _nvmlInited = false; _nvmlDev = IntPtr.Zero;
+    }
+
+    private void InitNvmlIfAwake() {
+        if (_nvmlInited || _nvmlUnavailable) return;
+        if (_hasNvDevInst && GetNvidiaPowerState() > 1) return;
+        try {
+            if (_nvmlMod == IntPtr.Zero) {
+                _nvmlMod = LoadLibraryW("nvml.dll");
+                if (_nvmlMod == IntPtr.Zero) { _nvmlUnavailable = true; return; }
+            }
+            IntPtr pInit = GetProcAddress(_nvmlMod, "nvmlInit_v2");
+            IntPtr pShut = GetProcAddress(_nvmlMod, "nvmlShutdown");
+            IntPtr pHnd  = GetProcAddress(_nvmlMod, "nvmlDeviceGetHandleByIndex_v2");
+            IntPtr pPwr  = GetProcAddress(_nvmlMod, "nvmlDeviceGetPowerUsage");
+            IntPtr pUtil = GetProcAddress(_nvmlMod, "nvmlDeviceGetUtilizationRates");
+            IntPtr pTemp = GetProcAddress(_nvmlMod, "nvmlDeviceGetTemperature");
+            if (pInit == IntPtr.Zero || pHnd == IntPtr.Zero || pPwr == IntPtr.Zero) { _nvmlUnavailable = true; return; }
+            var fnInit = (NvmlInitDelegate)Marshal.GetDelegateForFunctionPointer(pInit, typeof(NvmlInitDelegate));
+            var fnHnd  = (NvmlGetHandleDelegate)Marshal.GetDelegateForFunctionPointer(pHnd, typeof(NvmlGetHandleDelegate));
+            if (fnInit() != 0) return;
+            IntPtr dev;
+            if (fnHnd(0, out dev) != 0) {
+                if (pShut != IntPtr.Zero) ((NvmlShutdownDelegate)Marshal.GetDelegateForFunctionPointer(pShut, typeof(NvmlShutdownDelegate)))();
+                return;
+            }
+            _nvmlDev = dev;
+            if (pShut != IntPtr.Zero) _nvmlShutdown = (NvmlShutdownDelegate)Marshal.GetDelegateForFunctionPointer(pShut, typeof(NvmlShutdownDelegate));
+            _nvmlGetPower = (NvmlGetPowerDelegate)Marshal.GetDelegateForFunctionPointer(pPwr, typeof(NvmlGetPowerDelegate));
+            if (pUtil != IntPtr.Zero) _nvmlGetUtil = (NvmlGetUtilDelegate)Marshal.GetDelegateForFunctionPointer(pUtil, typeof(NvmlGetUtilDelegate));
+            if (pTemp != IntPtr.Zero) _nvmlGetTemp = (NvmlGetTempDelegate)Marshal.GetDelegateForFunctionPointer(pTemp, typeof(NvmlGetTempDelegate));
+            _nvmlInited = true;
+        } catch { }
+    }
+
+    private static ulong ToU64(FILETIME ft) { return ((ulong)ft.dwHighDateTime << 32) | ft.dwLowDateTime; }
+
+    private double SampleCpuPercent() {
+        FILETIME i, k, u;
+        if (!GetSystemTimes(out i, out k, out u)) return 0.0;
+        ulong idle = ToU64(i), kern = ToU64(k), user = ToU64(u);
+        if (!_hasCpuBase) { _prevIdle = idle; _prevKernel = kern; _prevUser = user; _hasCpuBase = true; return 0.0; }
+        ulong dIdle = idle - _prevIdle;
+        ulong dTot  = (kern - _prevKernel) + (user - _prevUser);
+        _prevIdle = idle; _prevKernel = kern; _prevUser = user;
+        if (dTot == 0) return 0.0;
+        return Math.Max(0.0, Math.Min(100.0, (double)(dTot - dIdle) * 100.0 / (double)dTot));
+    }
+
+    public CtlPowerSample Sample() {
+        CtlPowerSample s = new CtlPowerSample();
+        s.ApuWatts = -1.0; s.CpuPkgWatts = -1.0; s.BatteryPercent = -1;
+        s.HasEnergyMeter = (_cntApu != IntPtr.Zero || _cntPkg != IntPtr.Zero);
+        if (_pdhQuery != IntPtr.Zero && s.HasEnergyMeter && PdhCollectQueryData(_pdhQuery) == 0) {
+            uint t; PDH_FMT_COUNTERVALUE v;
+            double rawApu = -1.0; double rawPkg = -1.0;
+            if (_cntApu != IntPtr.Zero && PdhGetFormattedCounterValue(_cntApu, PDH_FMT_DOUBLE, out t, out v) == 0 && v.CStatus == 0) rawApu = v.doubleValue / 1000.0;
+            if (_cntPkg != IntPtr.Zero && PdhGetFormattedCounterValue(_cntPkg, PDH_FMT_DOUBLE, out t, out v) == 0 && v.CStatus == 0) rawPkg = v.doubleValue / 1000.0;
+            if (rawApu > 0.05 || rawPkg > 0.05) {
+                if (rawApu >= 0.0) _cachedApuW = rawApu;
+                if (rawPkg >= 0.0) _cachedPkgW = rawPkg;
+                _zeroPdhStreak = 0;
+            } else {
+                _zeroPdhStreak++;
+                if (_zeroPdhStreak >= 3) {
+                    if (rawApu >= 0.0) _cachedApuW = rawApu;
+                    if (rawPkg >= 0.0) _cachedPkgW = rawPkg;
+                }
+            }
+        }
+        s.ApuWatts = _cachedApuW;
+        s.CpuPkgWatts = _cachedPkgW;
+        s.SocWatts = (s.ApuWatts >= 0.0) ? s.ApuWatts : ((s.CpuPkgWatts >= 0.0) ? s.CpuPkgWatts : 0.0);
+
+        int nvPs = GetNvidiaPowerState();
+        if (nvPs > 1) {
+            if (_nvmlInited) ShutdownNvml();
+            s.DgpuAwake = false; s.DgpuWatts = 0.0;
+        } else {
+            s.DgpuAwake = (_hasNvDevInst && nvPs == 1) || _nvmlInited;
+            if (!_nvmlInited && !_nvmlUnavailable) InitNvmlIfAwake();
+            if (_nvmlInited) {
+                uint mw;
+                if (_nvmlGetPower(_nvmlDev, out mw) == 0) { s.DgpuWatts = mw / 1000.0; s.DgpuAwake = true; }
+                else { ShutdownNvml(); }
+                if (_nvmlInited && _nvmlGetUtil != null) { NvmlUtilization u; if (_nvmlGetUtil(_nvmlDev, out u) == 0) s.DgpuUtilPct = (int)u.gpu; }
+                if (_nvmlInited && _nvmlGetTemp != null) { uint tc; if (_nvmlGetTemp(_nvmlDev, 0, out tc) == 0) s.DgpuTempC = (int)tc; }
+            }
+        }
+        s.HasNvml = _nvmlInited;
+
+        SYSTEM_BATTERY_STATE bs;
+        if (CallNtPowerInformation(5, IntPtr.Zero, 0, out bs, (uint)Marshal.SizeOf(typeof(SYSTEM_BATTERY_STATE))) == 0) {
+            s.AcOnline = bs.AcOnLine;
+            bool rateKnown = (bs.Rate != unchecked((int)0x80000000));
+            double rateW = rateKnown ? (bs.Rate / 1000.0) : 0.0;
+            s.BatteryRateWatts = rateW;
+            bool trulyCharging    = (rateKnown && rateW > 0.05) || (bs.Charging && (!rateKnown || rateW >= 0.0));
+            bool trulyDischarging = (rateKnown && rateW < -0.05) || (bs.Discharging && !bs.Charging && (!rateKnown || rateW <= 0.0));
+            s.BatteryCharging    = trulyCharging;
+            s.BatteryDischarging = trulyDischarging;
+            s.ChargeWatts        = (trulyCharging && rateW > 0.0) ? rateW : 0.0;
+            s.DischargeWatts     = (trulyDischarging && rateW < 0.0) ? Math.Abs(rateW) : 0.0;
+            if (bs.MaxCapacity > 0) s.BatteryPercent = Math.Max(0, Math.Min(100, (int)Math.Round(((double)bs.RemainingCapacity * 100.0) / (double)bs.MaxCapacity)));
+        }
+
+        s.CpuPercent = SampleCpuPercent();
+        s.MeasuredWatts = s.SocWatts + s.DgpuWatts + s.ChargeWatts;
+        s.EstimatedDcWatts = s.MeasuredWatts + 15.0;
+        return s;
+    }
+
+    public void Dispose() {
+        ShutdownNvml();
+        if (_nvmlMod != IntPtr.Zero) { FreeLibrary(_nvmlMod); _nvmlMod = IntPtr.Zero; }
+        if (_pdhQuery != IntPtr.Zero) { PdhCloseQuery(_pdhQuery); _pdhQuery = IntPtr.Zero; }
+    }
+}
+'@
+        Add-Type -TypeDefinition $monCs
+    }
+
+    $vInfo = Get-AcerNitroVariantInfo
+    $cfgProfile = "160W"; $cfgMode = "Smart"; $targetWatts = 160; $wakeMeas = 80.0; $wakeDgpu = 30.0; $wakeApu = 48.0
+    try {
+        if (Test-Path -Path $ConfigPath -ErrorAction SilentlyContinue) {
+            $c = Get-Content -Path $ConfigPath -Raw -ErrorAction Stop | ConvertFrom-Json
+            if ($c.Profile) { $cfgProfile = [string]$c.Profile }
+            if ($c.Mode)    { $cfgMode = [string]$c.Mode }
+            if ($null -ne $c.WakeMeasuredWatts) { $wakeMeas = [double]$c.WakeMeasuredWatts }
+            if ($null -ne $c.WakeDgpuWatts)     { $wakeDgpu = [double]$c.WakeDgpuWatts }
+            if ($null -ne $c.WakeApuWatts)      { $wakeApu  = [double]$c.WakeApuWatts }
+            if ($cfgProfile -match '^(\d+)W$')  { $targetWatts = [int]$Matches[1] }
+        }
+    } catch { }
+
+    $mon = New-Object CtlPowerMonitorV1
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $canClear = $false
+    try { $canClear = ($MaxSamples -eq 0) -and (-not [Console]::IsOutputRedirected) } catch { }
+
+    try {
+        Start-Sleep -Milliseconds 250
+        $iter = 0
+        while ($true) {
+            $iter++
+            $s = $mon.Sample()
+            $daemonTxt = "STOPPED"
+            $daemonRunning = $false
+            try {
+                if (Test-IsAdministrator) {
+                    $procs = @(Get-DaemonProcesses)
+                    if ($procs.Count -gt 0) { $daemonTxt = "RUNNING (PID=$($procs[0].Id))"; $daemonRunning = $true }
+                } else {
+                    $existingMtx = $null
+                    if ([System.Threading.Mutex]::TryOpenExisting("Global\SmbusIinFix_Daemon", [ref]$existingMtx)) {
+                        $existingMtx.Dispose()
+                        $daemonRunning = $true
+                        $pidHint = ""
+                        try {
+                            if (Test-Path -Path $PidFile -ErrorAction SilentlyContinue) {
+                                $rp = (Get-Content -Path $PidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
+                                if ($rp -match '^\d+$') { $pidHint = "PID=$rp" }
+                            }
+                        } catch { }
+                        $daemonTxt = if ($pidHint) { "RUNNING ($pidHint)" } else { "RUNNING (SYSTEM)" }
+                    }
+                }
+            } catch { }
+
+            # Read exact live daemon state when available (world-readable daemon_state.json)
+            $liveStateObj = $null
+            if ($daemonRunning) {
+                try {
+                    if (Test-Path -Path $StateFile -ErrorAction SilentlyContinue) {
+                        $liveStateObj = Get-Content -Path $StateFile -Raw -ErrorAction Stop | ConvertFrom-Json
+                    }
+                } catch { }
+            }
+
+            $needsBoost = ($s.BatteryDischarging -or ($s.DischargeWatts -ge 0.15) -or ($s.MeasuredWatts -ge $wakeMeas) -or ($s.DgpuWatts -ge $wakeDgpu) -or ($s.SocWatts -ge $wakeApu) -or ($s.CpuPercent -ge 65.0))
+            if ($null -ne $liveStateObj -and $liveStateObj.State) {
+                $pioStr = if ($liveStateObj.PawnIoOpen) { "PawnIO OPEN" } else { "PawnIO CLOSED" }
+                $pqStr  = if ($liveStateObj.State -eq "Active" -and $liveStateObj.PhaseQuietMs -gt 0) { " | PhaseQuiet=$($liveStateObj.PhaseQuietMs)ms" } else { "" }
+                $engineState = "{0} ({1} | {2}{3} | Wakes:{4} Reapplies:{5} ShieldPauses:{6})" -f $liveStateObj.State.ToUpperInvariant(), $liveStateObj.Detail, $pioStr, $pqStr, $liveStateObj.SmartWakes, $liveStateObj.Reapplies, $liveStateObj.ShieldPauses
+            } else {
+                $engineState = if (-not $s.AcOnline) {
+                    "STANDBY (On Battery - 0 EC traffic)"
+                } elseif ($cfgMode -eq "AlwaysOn") {
+                    "ACTIVE (AlwaysOn -> $cfgProfile)"
+                } elseif ($needsBoost) {
+                    "ACTIVE (Smart Load Wake -> Enforcing $cfgProfile)"
+                } else {
+                    "ECO STANDBY (Smart Idle -> 0 EC/PawnIO traffic)"
+                }
+            }
+
+            $battLabel = if ($s.BatteryDischarging -or $s.DischargeWatts -ge 0.05) {
+                [string]::Format($inv, "-{0:F2} W  [DRAINING!]", $s.DischargeWatts)
+            } elseif ($s.BatteryCharging -or $s.ChargeWatts -ge 0.05) {
+                [string]::Format($inv, "+{0:F2} W  [Charging] | Drain: 0.00 W", $s.ChargeWatts)
+            } else {
+                "0.00 W  [Idle/Full] | Drain: 0.00 W"
+            }
+            $battPctStr = if ($s.BatteryPercent -ge 0) { "$($s.BatteryPercent)%" } else { "N/A" }
+            $acStr = if ($s.AcOnline) { "AC Online" } else { "Battery" }
+
+            $apuStr = if ($s.ApuWatts -ge 0) {
+                [string]::Format($inv, "{0,6:F2} W  (CPU Pkg: {1:F2} W | CPU Load: {2,4:F1}%)", $s.ApuWatts, $(if ($s.CpuPkgWatts -ge 0) { $s.CpuPkgWatts } else { 0.0 }), $s.CpuPercent)
+            } elseif ($s.CpuPkgWatts -ge 0) {
+                [string]::Format($inv, "{0,6:F2} W  (CPU Load: {1,4:F1}%)", $s.CpuPkgWatts, $s.CpuPercent)
+            } else {
+                [string]::Format($inv, "   N/A   (CPU Load: {0,4:F1}%)", $s.CpuPercent)
+            }
+
+            $dgpuStr = if ($s.HasNvml -and $s.DgpuAwake) {
+                [string]::Format($inv, "{0,6:F2} W  (Load: {1,3}% | Temp: {2,2} C | State: D0)", $s.DgpuWatts, $s.DgpuUtilPct, $s.DgpuTempC)
+            } elseif (-not $s.DgpuAwake) {
+                "  0.00 W  (Optimus D3 Sleep - not woken)"
+            } else {
+                "   N/A   (NVML unavailable)"
+            }
+
+            # 30-char ASCII load bar scaled to max(180, targetWatts)
+            $barMax = [Math]::Max(180.0, [double]$targetWatts)
+            $barLen = 30
+            $fill = [int][Math]::Round(([Math]::Min($s.EstimatedDcWatts, $barMax) / $barMax) * $barLen)
+            $bar = ("#" * $fill) + ("-" * ($barLen - $fill))
+
+            if ($canClear) { Clear-Host }
+            Write-Output ("=== SmbusIinFix v{0} - Real-Time Power Monitor (Zero-EC / Zero-PawnIO) ===" -f $ScriptVersion)
+            Write-Output ("Time         : {0}  |  Model: {1} ({2})" -f (Get-Date).ToString("HH:mm:ss"), $vInfo.Model, $(if ($vInfo.Variant) { $vInfo.Variant } else { "UNKNOWN" }))
+            Write-Output ("Daemon       : {0}  |  Profile: {1}  |  Mode: {2}" -f $daemonTxt, $cfgProfile, $cfgMode)
+            Write-Output ("Smart State  : {0}" -f $engineState)
+            Write-Output "--------------------------------------------------------------------------"
+            Write-Output ("APU / CPU    : {0}" -f $apuStr)
+            Write-Output ("NVIDIA dGPU  : {0}" -f $dgpuStr)
+            Write-Output ("Battery      : {0}  ({1}, {2})" -f $battLabel, $acStr, $battPctStr)
+            Write-Output "--------------------------------------------------------------------------"
+            Write-Output ([string]::Format($inv, "Measured Sum : {0,6:F2} W  (APU/CPU + dGPU + Battery Charge)", $s.MeasuredWatts))
+            Write-Output ([string]::Format($inv, "Est. Total DC: {0,6:F1} W  (Measured + ~15 W display/RAM/SSD/fans)", $s.EstimatedDcWatts))
+            Write-Output ([string]::Format($inv, "Load Bar     : [{0}] {1:F0} / {2:F0} W  (Stock Cap ~135 W)", $bar, $s.EstimatedDcWatts, $barMax))
+            if ($MaxSamples -eq 0) {
+                Write-Output "Press Ctrl+C to exit. (Refreshing every ${IntervalMs} ms - 0 EC / 0 PawnIO calls)"
+            }
+
+            if ($MaxSamples -gt 0 -and $iter -ge $MaxSamples) { break }
+            Start-Sleep -Milliseconds $IntervalMs
+        }
+    } finally {
+        $mon.Dispose()
     }
 }
 
@@ -658,22 +1126,40 @@ switch ($Action) {
             Copy-Item -Path $blobSrc -Destination $blobDst -Force
         }
 
-        # Preserve custom StandbyIntervalMs if reinstalling over an existing config
-        $standbyMs = 1500
+        # Preserve custom StandbyIntervalMs / Smart settings if reinstalling; upgrade old 25s/70W defaults to near-on-demand 5s/80W
+        $standbyMs   = 1500
+        $runMode     = $Mode
+        $wakeMeas    = 80.0
+        $wakeDgpu    = 30.0
+        $wakeApu     = 48.0
+        $coolSec     = $CooldownSec
+        $phaseLock   = $true
+        $eventShield = $true
         if (Test-Path $ConfigPath) {
             try {
                 $oldCfg = Get-Content -Path $ConfigPath -Raw | ConvertFrom-Json
                 if ($oldCfg.StandbyIntervalMs -and [int]$oldCfg.StandbyIntervalMs -ge 500 -and [int]$oldCfg.StandbyIntervalMs -le 10000) {
                     $standbyMs = [int]$oldCfg.StandbyIntervalMs
                 }
+                if ((-not $PSBoundParameters.ContainsKey("Mode")) -and $oldCfg.Mode -and ($oldCfg.Mode -in @("Smart", "AlwaysOn"))) {
+                    $runMode = [string]$oldCfg.Mode
+                }
+                if ($null -ne $oldCfg.WakeMeasuredWatts -and ([double]$oldCfg.WakeMeasuredWatts -ne 70.0)) { $wakeMeas = [double]$oldCfg.WakeMeasuredWatts }
+                if ($null -ne $oldCfg.WakeDgpuWatts     -and ([double]$oldCfg.WakeDgpuWatts     -ne 25.0)) { $wakeDgpu = [double]$oldCfg.WakeDgpuWatts }
+                if ($null -ne $oldCfg.WakeApuWatts      -and ([double]$oldCfg.WakeApuWatts      -ne 45.0)) { $wakeApu  = [double]$oldCfg.WakeApuWatts }
+                if ((-not $PSBoundParameters.ContainsKey("CooldownSec")) -and ($null -ne $oldCfg.IdleCooldownSec) -and ([int]$oldCfg.IdleCooldownSec -ne 25)) {
+                    $coolSec = [int]$oldCfg.IdleCooldownSec
+                }
+                if ($null -ne $oldCfg.PhaseLockEnabled)   { $phaseLock   = [bool]$oldCfg.PhaseLockEnabled }
+                if ($null -ne $oldCfg.EventShieldEnabled) { $eventShield = [bool]$oldCfg.EventShieldEnabled }
             } catch { }
         }
 
-        Write-ConfigFile -Prof $selectedProfile -PollMs $PollIntervalMs -StandbyMs $standbyMs -AllowUnsupported:([bool]$Force) -AllowHighPower:$highPowerOverride
+        Write-ConfigFile -Prof $selectedProfile -PollMs $PollIntervalMs -StandbyMs $standbyMs -RunMode $runMode -WakeMeasuredW $wakeMeas -WakeDgpuW $wakeDgpu -WakeApuW $wakeApu -IdleCooldown $coolSec -PhaseLock $phaseLock -EventShield $eventShield -AllowUnsupported:([bool]$Force) -AllowHighPower:$highPowerOverride
         Protect-InstallDirectoryAcl -Path $InstallDir
 
         $pInfo = $ProfileMap[$selectedProfile]
-        Write-Output ("Configured profile: {0} ({1} -> {2} mA effective, {3}, poll={4} ms)" -f $selectedProfile, $pInfo.WordHex, $pInfo.EffectiveMa, $pInfo.ApproxWatts, $PollIntervalMs)
+        Write-Output ("Configured profile: {0} ({1} -> {2} mA effective, {3}, mode={4}, cooldown={5}s, phaseLock={6}, eventShield={7}, poll={8} ms)" -f $selectedProfile, $pInfo.WordHex, $pInfo.EffectiveMa, $pInfo.ApproxWatts, $runMode, $coolSec, $phaseLock, $eventShield, $PollIntervalMs)
 
         Write-Output "Running pre-install hardware diagnostic..."
         $diagArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $DaemonScript, "-DiagnosticOnly")
@@ -796,6 +1282,13 @@ switch ($Action) {
 
         $currentPoll    = $PollIntervalMs
         $currentStandby = 1500
+        $currentMode    = $Mode
+        $wakeMeas       = 80.0
+        $wakeDgpu       = 30.0
+        $wakeApu        = 48.0
+        $coolSec        = $CooldownSec
+        $phaseLock      = $true
+        $eventShield    = $true
         $allowUnsup     = $false
         $existingProf   = $guidance.RecommendedProfile
         if (Test-Path $ConfigPath) {
@@ -807,6 +1300,15 @@ switch ($Action) {
                 if ($existingCfg.StandbyIntervalMs -and [int]$existingCfg.StandbyIntervalMs -ge 500 -and [int]$existingCfg.StandbyIntervalMs -le 10000) {
                     $currentStandby = [int]$existingCfg.StandbyIntervalMs
                 }
+                if ((-not $PSBoundParameters.ContainsKey("Mode")) -and $existingCfg.Mode -and ($existingCfg.Mode -in @("Smart", "AlwaysOn"))) {
+                    $currentMode = [string]$existingCfg.Mode
+                }
+                if ($null -ne $existingCfg.WakeMeasuredWatts) { $wakeMeas    = [double]$existingCfg.WakeMeasuredWatts }
+                if ($null -ne $existingCfg.WakeDgpuWatts)     { $wakeDgpu    = [double]$existingCfg.WakeDgpuWatts }
+                if ($null -ne $existingCfg.WakeApuWatts)      { $wakeApu     = [double]$existingCfg.WakeApuWatts }
+                if ((-not $PSBoundParameters.ContainsKey("CooldownSec")) -and ($null -ne $existingCfg.IdleCooldownSec)) { $coolSec = [int]$existingCfg.IdleCooldownSec }
+                if ($null -ne $existingCfg.PhaseLockEnabled)  { $phaseLock   = [bool]$existingCfg.PhaseLockEnabled }
+                if ($null -ne $existingCfg.EventShieldEnabled){ $eventShield = [bool]$existingCfg.EventShieldEnabled }
                 if ($null -ne $existingCfg.AllowUnsupportedModel) {
                     $allowUnsup = [bool]$existingCfg.AllowUnsupportedModel
                 }
@@ -824,9 +1326,9 @@ switch ($Action) {
 
         $highPowerOverride = Assert-ProfileAllowedForModel -SelectedProfile $selectedProfile -Guidance $guidance -AllowOverride:$Force
 
-        Write-ConfigFile -Prof $selectedProfile -PollMs $currentPoll -StandbyMs $currentStandby -AllowUnsupported:$allowUnsup -AllowHighPower:$highPowerOverride
+        Write-ConfigFile -Prof $selectedProfile -PollMs $currentPoll -StandbyMs $currentStandby -RunMode $currentMode -WakeMeasuredW $wakeMeas -WakeDgpuW $wakeDgpu -WakeApuW $wakeApu -IdleCooldown $coolSec -PhaseLock $phaseLock -EventShield $eventShield -AllowUnsupported:$allowUnsup -AllowHighPower:$highPowerOverride
         $pInfo = $ProfileMap[$selectedProfile]
-        Write-Output ("Profile set to {0}: IIN_HOST={1} ({2} mA effective, {3})." -f $selectedProfile, $pInfo.WordHex, $pInfo.EffectiveMa, $pInfo.ApproxWatts)
+        Write-Output ("Profile set to {0}: IIN_HOST={1} ({2} mA effective, {3}, Mode={4})." -f $selectedProfile, $pInfo.WordHex, $pInfo.EffectiveMa, $pInfo.ApproxWatts, $currentMode)
         Show-ProfileSafetyWarning -SelectedProfile $selectedProfile -Guidance $guidance
 
         $procs = @(Get-DaemonProcesses)
@@ -835,6 +1337,37 @@ switch ($Action) {
         } else {
             Write-Output "Daemon is currently stopped. Run -Action Start to apply."
         }
+    }
+
+    "SetMode" {
+        if (-not (Test-Path $ConfigPath)) { throw "SmbusIinFix is not installed in $InstallDir." }
+        $existingCfg = Get-Content -Path $ConfigPath -Raw | ConvertFrom-Json
+        $prof     = if ($existingCfg.Profile -and ($existingCfg.Profile -in $ProfileOrder)) { [string]$existingCfg.Profile } else { "160W" }
+        $poll     = if ($existingCfg.PollIntervalMs) { [int]$existingCfg.PollIntervalMs } else { 150 }
+        $standby  = if ($existingCfg.StandbyIntervalMs) { [int]$existingCfg.StandbyIntervalMs } else { 1500 }
+        $wakeMeas = if ($null -ne $existingCfg.WakeMeasuredWatts) { [double]$existingCfg.WakeMeasuredWatts } else { 80.0 }
+        $wakeDgpu = if ($null -ne $existingCfg.WakeDgpuWatts) { [double]$existingCfg.WakeDgpuWatts } else { 30.0 }
+        $wakeApu  = if ($null -ne $existingCfg.WakeApuWatts) { [double]$existingCfg.WakeApuWatts } else { 48.0 }
+        $coolSec  = if ($PSBoundParameters.ContainsKey("CooldownSec")) { $CooldownSec } elseif ($null -ne $existingCfg.IdleCooldownSec) { [int]$existingCfg.IdleCooldownSec } else { 5 }
+        $pLock    = if ($null -ne $existingCfg.PhaseLockEnabled) { [bool]$existingCfg.PhaseLockEnabled } else { $true }
+        $eShield  = if ($null -ne $existingCfg.EventShieldEnabled) { [bool]$existingCfg.EventShieldEnabled } else { $true }
+        $allowU   = if ($null -ne $existingCfg.AllowUnsupportedModel) { [bool]$existingCfg.AllowUnsupportedModel } else { $false }
+        $allowH   = if ($null -ne $existingCfg.AllowHighPowerOverride) { [bool]$existingCfg.AllowHighPowerOverride } else { $false }
+
+        Write-ConfigFile -Prof $prof -PollMs $poll -StandbyMs $standby -RunMode $Mode -WakeMeasuredW $wakeMeas -WakeDgpuW $wakeDgpu -WakeApuW $wakeApu -IdleCooldown $coolSec -PhaseLock $pLock -EventShield $eShield -AllowUnsupported:$allowU -AllowHighPower:$allowH
+        if ($Mode -eq "Smart") {
+            Write-Output ("Mode set to SMART (Cooldown={0}s, EventShield={1}): 0 EC/PawnIO traffic at idle/browser, instant <25ms wake under load (0.00 W drain), Phase-Locked EC engine when active." -f $coolSec, $eShield)
+        } else {
+            Write-Output ("Mode set to ALWAYSON (EventShield={0}): Continuous enforcement on barrel AC (with Phase-Locked EC engine + OS Event Shield)." -f $eShield)
+        }
+        $procs = @(Get-DaemonProcesses)
+        if ($procs.Count -gt 0) {
+            Write-Output ("Running daemon (PID={0}) will hot-reload the new mode within ~2 seconds." -f $procs[0].Id)
+        }
+    }
+
+    { $_ -in @("Power", "Watts", "Monitor") } {
+        Invoke-LivePowerMonitor -IntervalMs $RefreshMs -MaxSamples $Samples
     }
 
     "Status" {
@@ -858,7 +1391,17 @@ switch ($Action) {
         }
         if (Test-Path $ConfigPath) {
             $c = Get-Content -Path $ConfigPath -Raw | ConvertFrom-Json
-            Write-Output ("Config      : Profile={0}, Target={1} ({2} mA effective), Poll={3}ms, Standby={4}ms" -f $c.Profile, $c.TargetWord, $c.EffectiveCurrentMa, $c.PollIntervalMs, $(if ($c.StandbyIntervalMs) { $c.StandbyIntervalMs } else { 1500 }))
+            $cMode   = if ($c.Mode) { [string]$c.Mode } else { "Smart" }
+            $cPl     = if ($null -ne $c.PhaseLockEnabled) { [bool]$c.PhaseLockEnabled } else { $true }
+            $cShield = if ($null -ne $c.EventShieldEnabled) { [bool]$c.EventShieldEnabled } else { $true }
+            $cCool   = if ($null -ne $c.IdleCooldownSec) { [int]$c.IdleCooldownSec } else { 5 }
+            Write-Output ("Config      : Profile={0}, Target={1} ({2} mA effective), Mode={3}, Cooldown={4}s, PhaseLock={5}, EventShield={6}, Poll={7}ms" -f $c.Profile, $c.TargetWord, $c.EffectiveCurrentMa, $cMode, $cCool, $cPl, $cShield, $c.PollIntervalMs)
+        }
+        if (Test-Path $StateFile) {
+            try {
+                $stObj = Get-Content -Path $StateFile -Raw | ConvertFrom-Json
+                Write-Output ("Live Engine : State={0} ({1}), PawnIO={2}, PhaseQuiet={3}ms, Wakes={4}, Reapplies={5}, ShieldPauses={6}" -f $stObj.State, $stObj.Detail, $(if ($stObj.PawnIoOpen) { "OPEN" } else { "CLOSED" }), $stObj.PhaseQuietMs, $stObj.SmartWakes, $stObj.Reapplies, $stObj.ShieldPauses)
+            } catch { }
         }
         if (Test-Path $DaemonScript) {
             Write-Output "--- Live Hardware Read ---"

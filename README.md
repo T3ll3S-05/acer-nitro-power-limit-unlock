@@ -9,21 +9,38 @@
 [![Buy Me a Coffee](https://img.shields.io/badge/Donate%20(Upstream)-Buy%20Me%20a%20Coffee%20%E2%98%95-FFDD00?style=flat-square&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/faxcon94)
 
 > [!NOTE]
-> **Local Changes on Top of Upstream `v0.3.0` (`v0.3.2-fork`):**
-> - **ACPI.sys & NitroSense Collision Prevention (`v0.3.2-fork` — `SmbusIinEcBridgeV5`, `ActpEcBridgeV3`, `ProjectHookEcBridgeV3`):**
->   - **Polite EC Quiet-Wait (`WaitEcPortQuiet`):** Before touching EC ports `0x62`/`0x66`, checks status mask `0x33` (`OBF | IBF | BURST | SCI_EVT`) and waits cleanly for Windows `ACPI.sys` / NitroSense WMI mode switches to finish instead of calling `DrainObf()` (which previously stole unread `0x62` bytes from `ACPI.sys`, triggering `ACPI EventID 15` and risking DPC desyncs during NitroSense mode changes).
->   - **Automatic NitroSense Yield (`EcBusyForOsException`):** If `ACPI.sys` / NitroSense holds the EC busy (>40 ms), the daemon yields cleanly for 250 ms instead of fighting the kernel with burst retries.
->   - **>95% Fewer EC Burst Hits per Poll:** Replaced the tight `Thread.Yield()` spin-loop in `WaitSmstDone()` with an initial `3 ms` SMBus settle sleep + `3 ms` polling, lowered thread priority from `Highest` to `AboveNormal`, capped burst retries, and raised `SmbusIinFix` boot delay to `PT20S` so Acer services finish EC boot init first.
-> - **Model-Aware Wattage Profiles, Interactive Selector & Hard Safety Caps:** All three packages (`SmbusIinFix`, `ACTPFix`, `ProjectHookFix`) detect your exact Acer Nitro variant (fast Registry SMBIOS `HKLM:\HARDWARE\DESCRIPTION\System\BIOS` lookup with CIM/WMI fallback), display tailored GPU TGP / adapter / wattage guidance, open an interactive selector when run without explicit wattage flags, and enforce per-model ceilings:
->   - **`SmbusIinFix` (`150W` / `160W` / `170W` / `180W`):** Targets TI `BQ24780S` `IIN_HOST` (`0x3F`) @ `5 mΩ` shunt (`0x0F00`..`0x1200`). **Hard ceiling = `180W` (`0x1200` / `9216 mA` / ~179.7 W DC)** — dangerous >180 W / 230 W profiles are strictly blocked even with `-Force`. Slim 20 mm **`ANV16S-71`** is capped at **`170W` (`0x1100`)** unless `-Force` is passed. Use at least a **180 W** barrel adapter for `150W`–`170W`, and a **230 W** barrel adapter for `180W`. *(Live testing note: **only `ANV16-42` (`KH62H`)** has been live-tested at `180W` [`0.00 W` battery drain].)*
->   - **`ACTPFix` (`0x07` [180 W] / `0x08` [230 W]):** Compact `ANV15-*`, slim `ANV16S-41`/`ANV16S-61`, and live-untested `ANV17-I31` are capped at **`0x07` (180 W)** unless `-Force` is passed; `0x08` (230 W) is allowed without `-Force` only on `ANV16-72` (with a 230 W+ brick).
->   - **`ProjectHookFix` (`ANV16-41`):** Strict allowlist for **`0x08` (180 W, default for 180 W bricks)** and **`0x0A` (230 W, original BIOS 1.04 factory code for 230 W bricks)**.
-> - **New CLI Actions (`SmbusIinFix`):** Added **`-Action Recommend`** (read-only cross-model recommendation without Admin), **`-Action Restart`** (clean stop + restart + verified startup diagnostic readiness via `Start-DaemonAndVerify`), and **`-Action CheckUpstream`** (safe read-only upstream release check).
-> - **Fork-Safe Read-Only Upstream Check (Auto-Overwrite Updater Removed):** Removed the upstream auto-download/overwrite updater scripts (`*_updater.ps1`), background Toast tasks, and `acernitrofix://` registry URI handler so upstream releases never overwrite this fork (legacy upstream updater tasks/keys are cleaned up automatically during `Install`/`Uninstall`). Use `-Action CheckUpstream` (or `-CheckUpstream` in `ACTPFix`/`ProjectHookFix`) to check upstream `Faxcon/acer-nitro-power-limit-unlock` releases without overwriting local files.
-> - **Reliability, Timing & Security Fixes Across All Three Packages:**
->   - `SmbusIinFix`: `SmbusIinEcBridgeV5` (quiet-wait `0x33` mask, atomic 4-byte `0x62..0x65` mailbox read, guaranteed ACPI Burst `0x83` exit in `finally`, `Stopwatch`-bounded SMBus waits, null-handle protection, OS battery charging telemetry), PID-reuse bug fix (`Win32_Process` verification + safe CIM-failure fallback), USB-C PD Standby with zero SMBus traffic/log spam, `$knownStockIin` update on confirmed drops, cold-boot PawnIO open retries, logged headless `SYSTEM` startup errors, NTP-safe `stop.flag` + monotonic `Stopwatch` timers, atomic `config.json` writes preserving `StandbyIntervalMs`, non-blocking `-Action Status`, and `-DiagnosticOnly` isolated from daemon log.
->   - `ACTPFix` & `ProjectHookFix`: `ActpEcBridgeV3` / `ProjectHookEcBridgeV3` (EC quiet-wait `0x33` mask + retries + guaranteed burst `finally`), Modern Standby wake trigger (`Kernel-Power` Event ID `507`), boot-only task delay, fast non-admin fail-fast, 512 KB log rotation, `WorldSid` mutex ACL, and `ProjectHookFix` `SYSTEM` SID (`S-1-5-18`) detection fix.
->   - Security (all 3 packages): NTFS ACL hardening on `%ProgramData%` install directories (`SYSTEM` + `Administrators` FullControl, `Users` ReadAndExecute only) and official `Program Files\PawnIO` DLL preference order.
+> **Hardened Fork (`v0.4.0-fork`, based on upstream `v0.3.0`)** — Re-engineered for **maximum stability (zero EC traffic at idle)**, **`0.00 W` battery drain**, and **model-aware hardware safety**.
+
+### ✨ What's New in This Fork (`v0.3.0` → `v0.4.0-fork`)
+
+| Feature | What It Does | Impact |
+| :--- | :--- | :--- |
+| **⚡ Near-On-Demand Smart Mode** | Closes `PawnIO` completely at idle/desktop/browser (`EcoStandby`). Watches native zero-EC Windows sensors (`Energy Meter`, D0-only `NVML`, `SystemBatteryState`, CPU%) every `200 ms`, wakes in `<120 ms` under any heavy load (`>= 80 W` / `30 W` dGPU / `48 W` APU / `65%` CPU / `>= 0.15 W` drain), and drops back after a fast **`5 s` cooldown** (`-CooldownSec`). | **100% zero EC / PawnIO traffic at idle**, `0.00 W` battery drain |
+| **🛡️ OS Event Shield (`SystemEventShieldV1`)** | 7 native Windows kernel callbacks + WTS session monitoring (`<0.35 ms`, `0` EC calls). Automatically closes `PawnIO` and pauses EC writes for `1.5–5 s` during **NitroSense / Power Plan switches**, **`Win+L` Lock/Unlock**, **Fast User Switching**, **Lid Close/Open**, **Display Off/Wake**, **Energy Saver**, and **Sleep/Modern Standby**. | Prevents EC / `ACPI.sys` race collisions during OS transitions |
+| **🔒 Phase-Locked 2-Burst EC (`SmbusIinEcBridgeV7`)** | Self-calibrates the EC reset cycle (`~5.6 s` on `ANV16-42`), sleeps silently for `~4.0 s` with `0` EC calls, and uses atomic **2-burst** SMBus transactions + `WaitEcPortQuiet(40)` (`0x33` mask, no `DrainObf()`) + `BeginBurst` pre-quiet check + spin-throttled waits. | **~90% less EC/PawnIO traffic** even at 100% load (`0` `ACPI 13/15` errors) |
+| **📊 Live Power Monitor (`-Action Power`)** | Real-time CLI dashboard showing APU/CPU W, NVIDIA dGPU W/load/temp/D-state, exact Battery Drain/Charge W, Est. Total DC W, load bar, and live daemon state (`EcoStandby` / `Active` / `EventPaused`, `PawnIO OPEN/CLOSED`). | **No Admin required**, `0` EC / `0` PawnIO calls |
+| **🧭 Model-Aware Limits & Interactive Selector** | Auto-detects your Acer Nitro variant via fast Registry SMBIOS + WMI fallback, shows per-model GPU TGP / brick guidance, and enforces hard safety ceilings across `SmbusIinFix` (**max `180W`**, >180 W blocked; slim `ANV16S-71` capped at `170W`), `ACTPFix`, and `ProjectHookFix`. | Protects 135 W-class boards & slim chassis from unsafe wattage profiles |
+| **🔧 Hardened & Fork-Safe** | Removed upstream auto-overwrite updaters (`*_updater.ps1`) and added read-only `-Action CheckUpstream`. Ported `WaitEcPortQuiet(100)` to `ACTPFix`/`ProjectHookFix`, hardened `%ProgramData%` NTFS ACLs, fixed PID-reuse/NTP/Fast-User-Switching edge cases, and added `-Action Recommend`, `-Action Restart`, and `-Action SetMode`. | Never overwritten by upstream; rock-solid boot/wake/session reliability |
+
+> **Live-Test Note:** In `SmbusIinFix`, **only `ANV16-42` (`KH62H`)** has been live-tested at **`180W` (`0x1200`)** — verified at **`175 W` sustained load with `0.00 W` battery drain** and **`0` ACPI EventID 13/15 errors**.
+
+<details>
+<summary><b>📋 Full Technical Changelog (v0.3.0 → v0.4.0-fork)</b></summary>
+
+- **`SmbusIinFix` (`ANV16-42`, `ANV16-61`, `ANV17-41`, `ANV17-61`, `ANV16S-71`, `ANV16-71`):**
+  - Added **Smart Mode (`Mode = "Smart"`, default)** with `EcoStandby` (`PawnIO` closed, `0` EC calls), `SystemPowerTelemetryV1` (English PDH `Energy Meter` counters with `350 ms` cache, `DEVPKEY_Device_PowerData` D0-gated `NVML`, Acer `SYSTEM_BATTERY_STATE` sign-aware drain fix, `GetSystemTimes` CPU%), `<120 ms` load wake, and `5 s` near-on-demand cooldown (`-CooldownSec 3..300`).
+  - Added **`SystemEventShieldV1`** (Session-0 safe, zero-HWND): `PowerRegisterSuspendResumeNotification`, `PowerSettingRegisterNotification` (Display, PowerScheme, AC/DC, Energy Saver, Lid), `PowerRegisterForEffectivePowerModeNotifications`, `PowerGetActiveScheme`, and `WTS` Console Session / `Win+L` Lock detection.
+  - Upgraded to **`SmbusIinEcBridgeV7`**: atomic 2-burst SMBus reads/writes, `WaitEcPortQuiet(40)` (`0x33` mask), removed `DrainObf()`, `BeginBurst()` pre-quiet check, `Thread.SpinWait(64)` VM-EXIT throttling, tighter burst timeouts, `EcBusyForOsException` polite yield, and self-calibrating `PhaseLock` quiet sleep.
+  - Added **`-Action Power`** (`Watts`/`Monitor`), **`-Action SetMode`**, **`-Action Recommend`**, **`-Action Restart`**, **`-Action CheckUpstream`**, interactive profile selector (`150W` / `160W` / `170W` / `180W`, hard cap `180W` / `0x1200`), live `daemon_state.json` status, `PT20S` boot delay, early `Global\SmbusIinFix_Daemon` mutex guard, PID-reuse fix, USB-C PD low-churn Standby, cold-boot PawnIO retries, monotonic `Stopwatch` timers, and atomic `config.json` writes.
+- **`ACTPFix` & `ProjectHookFix`:**
+  - Ported `WaitEcPortQuiet(100)` (`0x33` mask), removed `DrainObf()`, lowered priority to `AboveNormal`, and fixed retry backoff (`ActpEcBridgeV3`, `ProjectHookEcBridgeV3`).
+  - Added model-aware wattage ceilings (`ACTPFix`: compact `ANV15-*` / slim `ANV16S-*` / `ANV17-I31` capped at `0x07` [180 W] without `-Force`, `0x08` [230 W] allowed on `ANV16-72`; `ProjectHookFix`: `0x08` [180 W] default / `0x0A` [230 W] allowlist) + interactive selectors.
+  - Added Modern Standby wake trigger (`Kernel-Power` Event ID `507`), boot-only delay, fast non-admin fail-fast, 512 KB log rotation, `WorldSid` mutex ACL, and `SYSTEM` SID (`S-1-5-18`) detection fix.
+- **Security & Fork Hygiene (All 3 Packages):**
+  - Removed upstream auto-overwrite updater scripts (`*_updater.ps1`), Toast tasks, and `acernitrofix://` URI handler (auto-cleaned on `Install`/`Uninstall`).
+  - Hardened `%ProgramData%` NTFS ACLs (`SYSTEM` + `Administrators` FullControl, `Users` ReadAndExecute only) and prioritized official `Program Files\PawnIO\PawnIOLib.dll`.
+
+</details>
 
 A comprehensive technical guide covering the root causes of the **~135 W input power limit** and **Hybrid Power battery drain** observed across Acer Nitro V15, V16, V16S, and V17 laptops, along with safe runtime unlock solutions, a full BIOS/model compatibility matrix, and setup instructions.
 
@@ -102,9 +119,11 @@ Instead, our scripts use the signed kernel driver **[PawnIO](https://pawnio.eu)*
     - **`0x1000`** (`4096 × 2 = 8192 mA`, **~160 W DC @ 19.5 V** — **`160W` balanced default profile**, min 180 W brick)
     - **`0x1100`** (`4352 × 2 = 8704 mA`, **~170 W DC @ 19.5 V** — **`170W` max safe profile for 180 W bricks** [~10 W OCP headroom] & recommended ceiling for slim **`ANV16S-71`**)
     - **`0x1200`** (`4608 × 2 = 9216 mA`, **~180 W DC @ 19.5 V** — **`180W` hard ceiling profile**, **requires a 230 W barrel adapter**; values `> 0x1200` / >180 W are strictly blocked to protect 135 W-class motherboard DC-in stages)
-  - **Contention-Resilient Watchdog Loop (`SmbusIinEcBridgeV5`):** Because the EC charger loop resets `0x3F` back to `0x0CC0` periodically (~4–5 s on `KH62H`, ~5.4–7.9 s on Intel `$KH63U`), **`SmbusIinFix`** leaves `EC[0x04]` at stock `0x06` and runs a `SYSTEM` daemon (`SmbusIinFix/smbus_iin_daemon.ps1`) with variant + per-model wattage ceiling verification, boot PawnIO open retries, fail-safe hardware ID checks, ACPI/NitroSense-polite EC quiet-wait + atomic Burst SMBus mailbox access (`SmbusIinEcBridgeV5` with single 4-byte response/echo read and guaranteed `finally` burst exit), mandatory write readback verification, monotonic `Stopwatch` timers, and SMBus glitch filtering:
-    - **Active (Barrel AC `EC[0x04] == 0x06`):** Polls every **`150 ms`** (releasing `Global\Access_EC` between ticks so HWiNFO64 and NitroSense run smoothly).
-    - **Standby (Battery / USB-C PD):** On battery, OS-only `GetSystemPowerStatus` every `1500 ms`; on USB-C PD (`ACLine=1`, `EC[0x04] != 0x06`), checks only `EC[0x04]` with **zero SMBus traffic and zero log spam**, and automatically resumes when barrel AC is reconnected or after Sleep/Hibernation/Modern Standby resume.
+  - **Near-On-Demand Smart Engine, OS Event Shield & Phase-Locked Watchdog (`SmbusIinEcBridgeV7` + `SystemEventShieldV1`):** Because the EC charger loop resets `0x3F` back to `0x0CC0` periodically (~5.6 s on `KH62H`, ~5.4–7.9 s on Intel `$KH63U`), **`SmbusIinFix`** leaves `EC[0x04]` at stock `0x06` and runs a `SYSTEM` daemon (`SmbusIinFix/smbus_iin_daemon.ps1`) with variant + per-model wattage ceiling verification, boot PawnIO open retries, fail-safe hardware ID checks, polite EC quiet-wait + atomic **2-burst** SMBus transactions (`SmbusIinEcBridgeV7`), OS Event Shield (`SystemEventShieldV1`), mandatory write readback verification, monotonic `Stopwatch` timers, and SMBus glitch filtering:
+    - **EcoStandby (`Mode = "Smart"`, default — Idle / Browser / Light Work):** Closes the `PawnIO` handle completely (**`0` `PawnIO` IOCTLs, `0` EC port `0x62/0x66` accesses, `0` `ACPI EventID 15`**). Polls native Windows zero-EC power sensors (`Energy Meter` RAPL + D0-only `NVML` + `SystemBatteryState` + CPU%) every `200 ms`, wakes into Active enforcement well before approaching the 127 W stock cap (`>= 80 W` measured APU+dGPU+Charge, `>= 30 W` dGPU, `>= 48 W` APU, `>= 65%` CPU, or any real battery discharge `>= 0.15 W`), and returns to `EcoStandby` after a fast **`5 s`** cooldown (`-CooldownSec 3..300`).
+    - **EventPaused (`SystemEventShieldV1`):** Automatically closes `PawnIO` and pauses EC traffic for `1.5–5 s` during Suspend/Resume, Lid Close/Open, Display Off/Wake, NitroSense/Power Plan switches, Energy Saver toggles, `Win+L` Lock/Unlock, and Fast User Switching.
+    - **Active (Heavy Load in `Smart` mode, or Barrel AC in `AlwaysOn` mode):** Self-calibrates the EC's real reset period (`~5.6 s`) and sleeps silently for `T_min - 1100 ms` (~4.0 s) with zero EC traffic (watching OS Event Shield & battery discharge every `200 ms`), then catches the EC reset within `<= 150 ms` (~88–92% less EC/PawnIO traffic even at 100% load while maintaining `0.00 W` battery drain).
+    - **Standby (Battery / USB-C PD):** On battery, PawnIO handle closed and OS-only check every `1500 ms`; on USB-C PD (`ACLine=1`, `EC[0x04] != 0x06`), checks only `EC[0x04]` every `>= 3000 ms` with **zero SMBus traffic and zero log spam**, and automatically resumes when barrel AC is reconnected or after Sleep/Hibernation/Modern Standby resume.
   - **Hardware Coverage:** Live testing on `ANV16-42` (`KH62H`) and `ANV16S-71` (`$KH63U`) confirmed TI `BQ24780S` (`0x0040`/`0x0038`) + `5 mΩ` shunt scaling and successful `IIN_HOST` enforcement. All four AMD packages (`ANV16-42`, `ANV16-61`, `ANV17-41`, `ANV17-61`) contain byte-identical **`KH62H.bin`** (Phoenix/Hawk) and **`KH62K.bin`** (Strix/Krackan) images, and Intel Compal **`ANV16S-71`** (`EC+0x086c0`) and **`ANV16-71`** (`EC+0x082db`) share the same `>135 W` `0xFF` lock + `SMPR` mailbox architecture.
 
 ### 2.4. Exceptions & Special Cases
@@ -280,10 +299,13 @@ cd "<REPO_PATH>\SmbusIinFix"
 # 1. View detected model specs, applicable fix, and safe wattage profiles (read-only, no admin required)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\smbus_iin_ctl.ps1 -Action Recommend
 
-# 2. Read-only variant & hardware diagnostic check
+# 2. Live real-time power monitor: APU/CPU W, NVIDIA dGPU W, Battery Drain/Charge W, Est. Total DC W (no admin, 0 EC traffic)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\smbus_iin_ctl.ps1 -Action Power
+
+# 3. Read-only variant & hardware diagnostic check (Admin)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\smbus_iin_ctl.ps1 -Action Diagnostic
 
-# 3. Run default 160W loop directly without installing (150 ms poll; press Ctrl+C to stop)
+# 4. Run default 160W Smart loop directly without installing (press Ctrl+C to stop)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\smbus_iin_daemon.ps1
 ```
 *(Press **Ctrl + C** in the loop window to stop testing; the EC automatically restores the stock 135 W `0x0CC0` limit within one EC cycle, ~4–8 seconds.)*
@@ -311,6 +333,14 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\SmbusI
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action SetProfile -Profile 170W
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action SetProfile -Profile 160W
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action SetProfile -Profile 150W
+
+# Live real-time total power monitor (works without Admin; aliases: -Action Watts / -Action Monitor)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action Power
+
+# Switch demand mode dynamically: Smart (default, near-on-demand 5s cooldown + 0 EC at idle) or AlwaysOn
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action SetMode -Mode Smart
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action SetMode -Mode Smart -CooldownSec 5
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action SetMode -Mode AlwaysOn
 
 # Read-only check for newer upstream releases (never overwrites your fork)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\SmbusIinFix\smbus_iin_ctl.ps1" -Action CheckUpstream

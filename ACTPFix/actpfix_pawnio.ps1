@@ -1,5 +1,5 @@
 # actpfix_pawnio.ps1 - Quanta EC RAM 0x6D (ACTP / 0x056D / 0xFE70856D) <- 0x07 (180W)
-# Version: 0.3.2-fork (based on upstream v0.3.0)
+# Version: 0.4.0-fork (based on upstream v0.3.0)
 # Compatible with Windows PowerShell 5.1 AND PowerShell 7+.
 # Run in an elevated shell:
 #   powershell.exe -ExecutionPolicy Bypass -File .\actpfix_pawnio.ps1
@@ -23,7 +23,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$ScriptVersion         = "0.3.2-fork"
+$ScriptVersion         = "0.4.0-fork"
 $UpstreamBaseVersion   = "0.3.0"
 $UpstreamRepo          = "Faxcon/acer-nitro-power-limit-unlock"
 
