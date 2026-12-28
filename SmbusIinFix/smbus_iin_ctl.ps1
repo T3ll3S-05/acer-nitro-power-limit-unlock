@@ -1,5 +1,5 @@
 # smbus_iin_ctl.ps1
-# Version: 0.4.4-fork (based on upstream v0.3.0)
+# Version: 0.4.5-fork (based on upstream v0.3.0)
 # Master management CLI for SmbusIinFix (%ProgramData%\SmbusIinFix)
 #
 # Actions:
@@ -11,7 +11,7 @@
 #   DisableAutoStart - Disable the auto-start scheduled task (boot/logon/wake)
 #   EnableAutoStart  - Re-enable the auto-start scheduled task
 #   SetProfile       - Switch power profile (interactive model-aware selector if -Profile omitted)
-#   SetMode          - Switch demand engine mode: Smart (default, 0 EC traffic at idle + instant wake) or AlwaysOn
+#   SetMode          - Switch engine mode: AlwaysOn (default, Dual-Pace 150ms/500ms + Thermal Guard) or Smart (0 EC idle)
 #   Power            - Live real-time power monitor (APU/CPU, NVIDIA dGPU, Battery Drain/Charge, Est. Total DC W; no Admin, 0 EC traffic)
 #   Watts            - Alias for Power
 #   Monitor          - Alias for Power
@@ -34,10 +34,13 @@ param(
     [string]$Profile = "160W",
 
     [ValidateSet("Smart", "AlwaysOn")]
-    [string]$Mode = "Smart",
+    [string]$Mode = "AlwaysOn",
 
     [ValidateRange(50, 2000)]
     [int]$PollIntervalMs = 150,
+
+    [ValidateRange(150, 1000)]
+    [int]$IdlePollIntervalMs = 500,
 
     [ValidateRange(3, 300)]
     [int]$CooldownSec = 5,
@@ -58,7 +61,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$ScriptVersion         = "0.4.4-fork"
+$ScriptVersion         = "0.4.5-fork"
 $UpstreamBaseVersion   = "0.3.0"
 $UpstreamRepo          = "Faxcon/acer-nitro-power-limit-unlock"
 
@@ -389,8 +392,9 @@ function Write-ConfigFile {
     param(
         [string]$Prof,
         [int]$PollMs,
+        [int]$IdlePollMs = 500,
         [int]$StandbyMs = 1500,
-        [string]$RunMode = "Smart",
+        [string]$RunMode = "AlwaysOn",
         [double]$WakeDcW = 102.0,
         [int]$IdleCooldown = 5,
         [bool]$PhaseLock = $true,
@@ -399,12 +403,15 @@ function Write-ConfigFile {
         [bool]$AllowHighPower = $false
     )
     $p = $ProfileMap[$Prof]
+    $IdlePollMs = [Math]::Max($PollMs, $IdlePollMs)
+    if ($PollMs -le 1000 -and $IdlePollMs -gt 1000) { $IdlePollMs = 1000 }
     $obj = [ordered]@{
         Profile                = $Prof
         TargetWord             = $p.WordHex
         EffectiveCurrentMa     = $p.EffectiveMa
         Mode                   = $RunMode
         PollIntervalMs         = $PollMs
+        IdlePollIntervalMs     = $IdlePollMs
         StandbyIntervalMs      = $StandbyMs
         WakeDcWatts            = $WakeDcW
         IdleCooldownSec        = $IdleCooldown
@@ -776,15 +783,17 @@ public sealed class CtlPowerMonitorV2 : IDisposable {
     }
 
     $vInfo = Get-AcerNitroVariantInfo
-    $cfgProfile = "160W"; $cfgMode = "Smart"; $targetWatts = 160; $wakeDc = 102.0; $coolSec = 5; $cfgWordHex = "0x1000"
+    $cfgProfile = "160W"; $cfgMode = "AlwaysOn"; $targetWatts = 160; $wakeDc = 102.0; $coolSec = 5; $cfgWordHex = "0x1000"; $cfgPollMs = 150; $cfgIdlePollMs = 500
     try {
         if (Test-Path -Path $ConfigPath -ErrorAction SilentlyContinue) {
             $c = Get-Content -Path $ConfigPath -Raw -ErrorAction Stop | ConvertFrom-Json
             if ($c.Profile)    { $cfgProfile = [string]$c.Profile }
             if ($c.TargetWord) { $cfgWordHex = [string]$c.TargetWord }
             if ($c.Mode)       { $cfgMode = [string]$c.Mode }
-            if ($null -ne $c.WakeDcWatts)     { $wakeDc  = [double]$c.WakeDcWatts }
-            if ($null -ne $c.IdleCooldownSec) { $coolSec = [int]$c.IdleCooldownSec }
+            if ($null -ne $c.PollIntervalMs)     { $cfgPollMs = [int]$c.PollIntervalMs }
+            if ($null -ne $c.IdlePollIntervalMs) { $cfgIdlePollMs = [int]$c.IdlePollIntervalMs }
+            if ($null -ne $c.WakeDcWatts)        { $wakeDc  = [double]$c.WakeDcWatts }
+            if ($null -ne $c.IdleCooldownSec)    { $coolSec = [int]$c.IdleCooldownSec }
             if ($cfgProfile -match '^(\d+)W$') { $targetWatts = [int]$Matches[1] }
         }
     } catch { }
@@ -981,7 +990,7 @@ public sealed class CtlPowerMonitorV2 : IDisposable {
             }
 
             $effDcNow = if ($s.HasEnergyMeter) { $cleanEstDc } else { ($s.CpuPercent * 0.80) + $s.DgpuWatts + $effChargeW + 15.0 }
-            $needsBoost = ($s.BatteryDischarging -or ($s.DischargeWatts -ge 0.15) -or ($effDcNow -ge $wakeDc))
+            $needsBoost = ($s.BatteryDischarging -or ($s.DischargeWatts -ge 0.15) -or ($effDcNow -ge $wakeDc) -or ($s.DgpuAwake -and $s.HasNvml -and $s.DgpuWatts -ge 28.0 -and $effDcNow -ge 74.0))
 
             $engineStateShort = "UNKNOWN"
             $engineColor = "Gray"
@@ -990,8 +999,9 @@ public sealed class CtlPowerMonitorV2 : IDisposable {
             if ($null -ne $liveStateObj -and $liveStateObj.State) {
                 $engineStateShort = ([string]$liveStateObj.State).ToUpperInvariant()
                 $pioStr = if ($liveStateObj.PawnIoOpen) { "PawnIO OPEN" } else { "PawnIO CLOSED" }
-                $pqStr  = if ($liveStateObj.State -eq "Active" -and $liveStateObj.PhaseQuietMs -gt 0) { " | PhaseQuiet: $($liveStateObj.PhaseQuietMs)ms" } else { "" }
-                $engineLine1 = "{0} ({1} | {2}{3})" -f $engineStateShort, $liveStateObj.Detail, $pioStr, $pqStr
+                $detStr = ([string]$liveStateObj.Detail) -replace '^Enforcing ', ''
+                $pqStr  = if ($liveStateObj.State -eq "Active" -and $liveStateObj.PhaseQuietMs -gt 0) { " | Quiet: $($liveStateObj.PhaseQuietMs)ms" } else { "" }
+                $engineLine1 = "{0} ({1} | {2}{3})" -f $engineStateShort, $detStr, $pioStr, $pqStr
                 $engineLine2 = "Counters -> Wakes: {0} | Reapplies: {1} | Shield Pauses: {2}" -f $liveStateObj.SmartWakes, $liveStateObj.Reapplies, $liveStateObj.ShieldPauses
                 switch ($engineStateShort) {
                     "ECOSTANDBY"  { $engineColor = "Green" }
@@ -1162,9 +1172,13 @@ public sealed class CtlPowerMonitorV2 : IDisposable {
 
             Write-UiLine "  LEGEND / STATIC REFERENCE" "DarkCyan" $padW
             Write-UiLine ("  " + ("-" * $subRuleW)) "DarkGray" $padW
-            Write-UiLine ([string]::Format($inv, "  Limits  : Cap {0} ({1}) | Wake >={2:F0}W (Inst >={3:F0}W) | Hold >={4:F0}W ({5}s)", $cfgProfile, $cfgWordHex, $wakeDc, $instantDc, $holdDc, $coolSec)) "DarkGray" $padW
+            if ($cfgMode -eq "AlwaysOn") {
+                Write-UiLine ([string]::Format($inv, "  Limits  : Cap {0} ({1}) | Dual-Pace: {2}ms Load / {3}ms Idle | Thermal >=80C", $cfgProfile, $cfgWordHex, $cfgPollMs, $cfgIdlePollMs)) "DarkGray" $padW
+            } else {
+                Write-UiLine ([string]::Format($inv, "  Limits  : Cap {0} ({1}) | Wake >={2:F0}W DC or dGPU>=28W&74W | Hold >={3:F0}W", $cfgProfile, $cfgWordHex, $wakeDc, $holdDc)) "DarkGray" $padW
+            }
             Write-UiLine "  Power   : Stock EC ~127W | Est. DC = Silicon + Chg + 15W + 6% load (>60W)" "DarkGray" $padW
-            Write-UiLine "  Monitor : Passive window (0 EC calls); only daemon uses EC while ACTIVE." "DarkGray" $padW
+            Write-UiLine "  Monitor : Passive window (0 EC calls); Phase-Lock + Event Shield in daemon." "DarkGray" $padW
             Write-UiLine ("=" * $ruleW) "DarkCyan" $padW
 
             if ($isInteractiveUi) {
@@ -1495,8 +1509,9 @@ switch ($Action) {
             Copy-Item -Path $blobSrc -Destination $blobDst -Force
         }
 
-        # Preserve custom StandbyIntervalMs / Smart settings if reinstalling; upgrade cleanly to v0.4.2 Total-DC defaults
+        # Preserve custom StandbyIntervalMs / IdlePollIntervalMs settings if reinstalling; upgrade cleanly to v0.4.5 AlwaysOn Dual-Pace defaults
         $standbyMs   = 1500
+        $idlePollMs  = $IdlePollIntervalMs
         $runMode     = $Mode
         $wakeDc      = 102.0
         $coolSec     = $CooldownSec
@@ -1508,8 +1523,8 @@ switch ($Action) {
                 if ($oldCfg.StandbyIntervalMs -and [int]$oldCfg.StandbyIntervalMs -ge 500 -and [int]$oldCfg.StandbyIntervalMs -le 10000) {
                     $standbyMs = [int]$oldCfg.StandbyIntervalMs
                 }
-                if ((-not $PSBoundParameters.ContainsKey("Mode")) -and $oldCfg.Mode -and ($oldCfg.Mode -in @("Smart", "AlwaysOn"))) {
-                    $runMode = [string]$oldCfg.Mode
+                if ((-not $PSBoundParameters.ContainsKey("IdlePollIntervalMs")) -and $null -ne $oldCfg.IdlePollIntervalMs -and [int]$oldCfg.IdlePollIntervalMs -ge 150 -and [int]$oldCfg.IdlePollIntervalMs -le 1000) {
+                    $idlePollMs = [int]$oldCfg.IdlePollIntervalMs
                 }
                 if ($null -ne $oldCfg.WakeDcWatts) { $wakeDc = [double]$oldCfg.WakeDcWatts }
                 if ((-not $PSBoundParameters.ContainsKey("CooldownSec")) -and ($null -ne $oldCfg.IdleCooldownSec) -and ([int]$oldCfg.IdleCooldownSec -ne 25)) {
@@ -1520,11 +1535,13 @@ switch ($Action) {
             } catch { }
         }
 
-        Write-ConfigFile -Prof $selectedProfile -PollMs $PollIntervalMs -StandbyMs $standbyMs -RunMode $runMode -WakeDcW $wakeDc -IdleCooldown $coolSec -PhaseLock $phaseLock -EventShield $eventShield -AllowUnsupported:([bool]$Force) -AllowHighPower:$highPowerOverride
+        $idlePollMs = [Math]::Max($PollIntervalMs, $idlePollMs)
+        if ($PollIntervalMs -le 1000 -and $idlePollMs -gt 1000) { $idlePollMs = 1000 }
+        Write-ConfigFile -Prof $selectedProfile -PollMs $PollIntervalMs -IdlePollMs $idlePollMs -StandbyMs $standbyMs -RunMode $runMode -WakeDcW $wakeDc -IdleCooldown $coolSec -PhaseLock $phaseLock -EventShield $eventShield -AllowUnsupported:([bool]$Force) -AllowHighPower:$highPowerOverride
         Protect-InstallDirectoryAcl -Path $InstallDir
 
         $pInfo = $ProfileMap[$selectedProfile]
-        Write-Output ("Configured profile: {0} ({1} -> {2} mA effective, {3}, mode={4}, wakeDC={5:F0}W, cooldown={6}s, phaseLock={7}, eventShield={8}, poll={9} ms)" -f $selectedProfile, $pInfo.WordHex, $pInfo.EffectiveMa, $pInfo.ApproxWatts, $runMode, $wakeDc, $coolSec, $phaseLock, $eventShield, $PollIntervalMs)
+        Write-Output ("Configured profile: {0} ({1} -> {2} mA effective, {3}, mode={4}, loadPoll={5}ms, idlePoll={6}ms, phaseLock={7}, eventShield={8})" -f $selectedProfile, $pInfo.WordHex, $pInfo.EffectiveMa, $pInfo.ApproxWatts, $runMode, $PollIntervalMs, $idlePollMs, $phaseLock, $eventShield)
 
         Write-Output "Running pre-install hardware diagnostic..."
         $diagArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $DaemonScript, "-DiagnosticOnly")
@@ -1645,20 +1662,24 @@ switch ($Action) {
         $vInfo    = Get-AcerNitroVariantInfo
         $guidance = Get-SmbusModelGuidance -Variant $vInfo.Variant
 
-        $currentPoll    = $PollIntervalMs
-        $currentStandby = 1500
-        $currentMode    = $Mode
-        $wakeDc         = 102.0
-        $coolSec        = $CooldownSec
-        $phaseLock      = $true
-        $eventShield    = $true
-        $allowUnsup     = $false
-        $existingProf   = $guidance.RecommendedProfile
+        $currentPoll     = $PollIntervalMs
+        $currentIdlePoll = $IdlePollIntervalMs
+        $currentStandby  = 1500
+        $currentMode     = $Mode
+        $wakeDc          = 102.0
+        $coolSec         = $CooldownSec
+        $phaseLock       = $true
+        $eventShield     = $true
+        $allowUnsup      = $false
+        $existingProf    = $guidance.RecommendedProfile
         if (Test-Path $ConfigPath) {
             try {
                 $existingCfg = Get-Content -Path $ConfigPath -Raw | ConvertFrom-Json
                 if ((-not $PSBoundParameters.ContainsKey("PollIntervalMs")) -and $existingCfg.PollIntervalMs) {
                     $currentPoll = [int]$existingCfg.PollIntervalMs
+                }
+                if ((-not $PSBoundParameters.ContainsKey("IdlePollIntervalMs")) -and $existingCfg.IdlePollIntervalMs) {
+                    $currentIdlePoll = [int]$existingCfg.IdlePollIntervalMs
                 }
                 if ($existingCfg.StandbyIntervalMs -and [int]$existingCfg.StandbyIntervalMs -ge 500 -and [int]$existingCfg.StandbyIntervalMs -le 10000) {
                     $currentStandby = [int]$existingCfg.StandbyIntervalMs
@@ -1687,7 +1708,7 @@ switch ($Action) {
 
         $highPowerOverride = Assert-ProfileAllowedForModel -SelectedProfile $selectedProfile -Guidance $guidance -AllowOverride:$Force
 
-        Write-ConfigFile -Prof $selectedProfile -PollMs $currentPoll -StandbyMs $currentStandby -RunMode $currentMode -WakeDcW $wakeDc -IdleCooldown $coolSec -PhaseLock $phaseLock -EventShield $eventShield -AllowUnsupported:$allowUnsup -AllowHighPower:$highPowerOverride
+        Write-ConfigFile -Prof $selectedProfile -PollMs $currentPoll -IdlePollMs $currentIdlePoll -StandbyMs $currentStandby -RunMode $currentMode -WakeDcW $wakeDc -IdleCooldown $coolSec -PhaseLock $phaseLock -EventShield $eventShield -AllowUnsupported:$allowUnsup -AllowHighPower:$highPowerOverride
         $pInfo = $ProfileMap[$selectedProfile]
         Write-Output ("Profile set to {0}: IIN_HOST={1} ({2} mA effective, {3}, Mode={4})." -f $selectedProfile, $pInfo.WordHex, $pInfo.EffectiveMa, $pInfo.ApproxWatts, $currentMode)
         Show-ProfileSafetyWarning -SelectedProfile $selectedProfile -Guidance $guidance
@@ -1704,8 +1725,9 @@ switch ($Action) {
         if (-not (Test-Path $ConfigPath)) { throw "SmbusIinFix is not installed in $InstallDir." }
         $existingCfg = Get-Content -Path $ConfigPath -Raw | ConvertFrom-Json
         $prof     = if ($existingCfg.Profile -and ($existingCfg.Profile -in $ProfileOrder)) { [string]$existingCfg.Profile } else { "160W" }
-        $targetMode = if ($PSBoundParameters.ContainsKey("Mode")) { $Mode } elseif ($existingCfg.Mode -and ($existingCfg.Mode -in @("Smart", "AlwaysOn"))) { [string]$existingCfg.Mode } else { "Smart" }
+        $targetMode = if ($PSBoundParameters.ContainsKey("Mode")) { $Mode } elseif ($existingCfg.Mode -and ($existingCfg.Mode -in @("Smart", "AlwaysOn"))) { [string]$existingCfg.Mode } else { "AlwaysOn" }
         $poll     = if ($existingCfg.PollIntervalMs) { [int]$existingCfg.PollIntervalMs } else { 150 }
+        $idlePoll = if ($PSBoundParameters.ContainsKey("IdlePollIntervalMs")) { $IdlePollIntervalMs } elseif ($existingCfg.IdlePollIntervalMs) { [int]$existingCfg.IdlePollIntervalMs } else { 500 }
         $standby  = if ($existingCfg.StandbyIntervalMs) { [int]$existingCfg.StandbyIntervalMs } else { 1500 }
         $wakeDc   = if ($null -ne $existingCfg.WakeDcWatts) { [double]$existingCfg.WakeDcWatts } else { 102.0 }
         $coolSec  = if ($PSBoundParameters.ContainsKey("CooldownSec")) { $CooldownSec } elseif ($null -ne $existingCfg.IdleCooldownSec) { [int]$existingCfg.IdleCooldownSec } else { 5 }
@@ -1714,11 +1736,13 @@ switch ($Action) {
         $allowU   = if ($null -ne $existingCfg.AllowUnsupportedModel) { [bool]$existingCfg.AllowUnsupportedModel } else { $false }
         $allowH   = if ($null -ne $existingCfg.AllowHighPowerOverride) { [bool]$existingCfg.AllowHighPowerOverride } else { $false }
 
-        Write-ConfigFile -Prof $prof -PollMs $poll -StandbyMs $standby -RunMode $targetMode -WakeDcW $wakeDc -IdleCooldown $coolSec -PhaseLock $pLock -EventShield $eShield -AllowUnsupported:$allowU -AllowHighPower:$allowH
+        $idlePoll = [Math]::Max($poll, $idlePoll)
+        if ($poll -le 1000 -and $idlePoll -gt 1000) { $idlePoll = 1000 }
+        Write-ConfigFile -Prof $prof -PollMs $poll -IdlePollMs $idlePoll -StandbyMs $standby -RunMode $targetMode -WakeDcW $wakeDc -IdleCooldown $coolSec -PhaseLock $pLock -EventShield $eShield -AllowUnsupported:$allowU -AllowHighPower:$allowH
         if ($targetMode -eq "Smart") {
-            Write-Output ("Mode set to SMART (Cooldown={0}s, EventShield={1}): 0 EC/PawnIO traffic at idle/browser, instant wake under load (0.00 W drain), Phase-Locked EC engine when active." -f $coolSec, $eShield)
+            Write-Output ("Mode set to SMART (Cooldown={0}s, EventShield={1}): 0 EC/PawnIO traffic at idle/browser, instant wake on >=112W/drain/-40mWh or dGPU>=28W&74W (0.00 W drain)." -f $coolSec, $eShield)
         } else {
-            Write-Output ("Mode set to ALWAYSON (EventShield={0}): Continuous enforcement on barrel AC (with Phase-Locked EC engine + OS Event Shield)." -f $eShield)
+            Write-Output ("Mode set to ALWAYSON (Dual-Pace {0}ms Load / {1}ms Idle, Thermal Guard >=80C, EventShield={2}): Always-armed on barrel AC with ~90% less EC traffic than v0.3.0." -f $poll, $idlePoll, $eShield)
         }
         $procs = @(Get-DaemonProcesses)
         if ($procs.Count -gt 0) {
@@ -1817,14 +1841,25 @@ switch ($Action) {
         Write-StatSegs @(@("  Model   : ", "DarkGray"), @(("{0,-31}" -f "$($st.Model) ($($st.Variant))"), "White"), @("Profile : ", "DarkGray"), @("$($st.Profile) ($($st.TargetWord)) ", "Yellow"), @("[$($st.Mode)]", "White"))
         Write-StatSegs @(@("  Started : ", "DarkGray"), @(("{0,-31}" -f $st.StartedLocal), "Cyan"), @("Uptime  : ", "DarkGray"), @((Format-Dur $st.UptimeSec), "White"), @("  (Updated: $($st.LastUpdatedLocal.Substring(11)))", "DarkGray"))
         Write-StatSegs @(@("  State   : ", "DarkGray"), @("$($st.CurrentState) ($($st.CurrentDetail))", $(if ($st.CurrentState -eq "Active") { "Yellow" } elseif ($st.CurrentState -eq "EcoStandby") { "Green" } else { "Gray" })))
-        Write-StatSegs @(
-            @("  Time    : ", "DarkGray"),
-            @([string]::Format($inv, "Active {0} ({1:F1}%)", (Format-Dur $st.TimeActiveSec), $actPct), "Yellow"), @(" | ", "DarkGray"),
-            @([string]::Format($inv, "Eco 0-EC {0} ({1:F1}%)", (Format-Dur $st.TimeEcoStandbySec), $ecoPct), "Green"), @(" | ", "DarkGray"),
-            @([string]::Format($inv, "Paused {0:F0}s ({1:F1}%)", [double]$st.TimeEventPausedSec, $pauPct), "Magenta")
-        )
+        if ($st.Mode -eq "AlwaysOn" -and ($null -ne $st.PSObject.Properties["TimeActiveLoadSec"]) -and ($null -ne $st.PSObject.Properties["TimeActiveIdleSec"])) {
+            $ldPct = [Math]::Round(([double]$st.TimeActiveLoadSec * 100.0) / $totS, 1)
+            $idPct = [Math]::Round(([double]$st.TimeActiveIdleSec * 100.0) / $totS, 1)
+            Write-StatSegs @(
+                @("  Time    : ", "DarkGray"),
+                @([string]::Format($inv, "Active {0} (Load {1:F1}% / Idle {2:F1}%)", (Format-Dur $st.TimeActiveSec), $ldPct, $idPct), "Yellow"), @(" | ", "DarkGray"),
+                @([string]::Format($inv, "Paused {0:F0}s ({1:F1}%)", [double]$st.TimeEventPausedSec, $pauPct), "Magenta")
+            )
+        } else {
+            Write-StatSegs @(
+                @("  Time    : ", "DarkGray"),
+                @([string]::Format($inv, "Active {0} ({1:F1}%)", (Format-Dur $st.TimeActiveSec), $actPct), "Yellow"), @(" | ", "DarkGray"),
+                @([string]::Format($inv, "Eco 0-EC {0} ({1:F1}%)", (Format-Dur $st.TimeEcoStandbySec), $ecoPct), "Green"), @(" | ", "DarkGray"),
+                @([string]::Format($inv, "Paused {0:F0}s ({1:F1}%)", [double]$st.TimeEventPausedSec, $pauPct), "Magenta")
+            )
+        }
         Write-StatLine ""
-        Write-StatSegs @(@("  POWER STATS (SINCE APPLIED)", "Cyan"), @(("{0,20}" -f ""), "Gray"), @(("{0,10} {1,10} {2,10}" -f "ALL AVG", "ACTIVE AVG", "MAX"), "DarkCyan"))
+        $actColHdr = if ($st.Mode -eq "AlwaysOn") { "LOAD AVG" } else { "ACTIVE AVG" }
+        Write-StatSegs @(@("  POWER STATS (SINCE APPLIED)", "Cyan"), @(("{0,20}" -f ""), "Gray"), @(("{0,10} {1,10} {2,10}" -f "ALL AVG", $actColHdr, "MAX"), "DarkCyan"))
         Write-StatLine $sub "DarkGray"
         Write-StatSegs @(@("  APU / CPU      ", "White"), @(("{0,-32}" -f "(AMD/Intel Energy Meter)"), "DarkGray"), @((Format-StatTriple $st.PowerOverall.ApuW $st.PowerActive.ApuW "W"), "White"))
         Write-StatSegs @(@("  NVIDIA dGPU    ", "White"), @(("{0,-32}" -f "(NVML D0-Only Sensor)"), "DarkGray"), @((Format-StatTriple $st.PowerOverall.DgpuW $st.PowerActive.DgpuW "W"), "Yellow"))
@@ -1933,17 +1968,19 @@ switch ($Action) {
         }
         if (Test-Path $ConfigPath) {
             $c = Get-Content -Path $ConfigPath -Raw | ConvertFrom-Json
-            $cMode   = if ($c.Mode) { [string]$c.Mode } else { "Smart" }
-            $cPl     = if ($null -ne $c.PhaseLockEnabled) { [bool]$c.PhaseLockEnabled } else { $true }
-            $cShield = if ($null -ne $c.EventShieldEnabled) { [bool]$c.EventShieldEnabled } else { $true }
-            $cCool   = if ($null -ne $c.IdleCooldownSec) { [int]$c.IdleCooldownSec } else { 5 }
-            $cWakeDc = if ($null -ne $c.WakeDcWatts) { [double]$c.WakeDcWatts } else { 102.0 }
-            Write-Output ("Config      : Profile={0}, Target={1} ({2} mA effective), Mode={3}, WakeDC={4:F0}W, Cooldown={5}s, PhaseLock={6}, EventShield={7}, Poll={8}ms" -f $c.Profile, $c.TargetWord, $c.EffectiveCurrentMa, $cMode, $cWakeDc, $cCool, $cPl, $cShield, $c.PollIntervalMs)
+            $cMode     = if ($c.Mode) { [string]$c.Mode } else { "AlwaysOn" }
+            $cPl       = if ($null -ne $c.PhaseLockEnabled) { [bool]$c.PhaseLockEnabled } else { $true }
+            $cShield   = if ($null -ne $c.EventShieldEnabled) { [bool]$c.EventShieldEnabled } else { $true }
+            $cCool     = if ($null -ne $c.IdleCooldownSec) { [int]$c.IdleCooldownSec } else { 5 }
+            $cWakeDc   = if ($null -ne $c.WakeDcWatts) { [double]$c.WakeDcWatts } else { 102.0 }
+            $cIdlePoll = if ($null -ne $c.IdlePollIntervalMs) { [int]$c.IdlePollIntervalMs } else { 500 }
+            Write-Output ("Config      : Profile={0}, Target={1} ({2} mA effective), Mode={3}, LoadPoll={4}ms, IdlePoll={5}ms, WakeDC={6:F0}W, Cooldown={7}s, PhaseLock={8}, EventShield={9}" -f $c.Profile, $c.TargetWord, $c.EffectiveCurrentMa, $cMode, $c.PollIntervalMs, $cIdlePoll, $cWakeDc, $cCool, $cPl, $cShield)
         }
         if ($procs.Count -gt 0 -and (Test-Path $StateFile)) {
             try {
                 $stObj = Get-Content -Path $StateFile -Raw | ConvertFrom-Json
-                Write-Output ("Live Engine : State={0} ({1}), PawnIO={2}, PhaseQuiet={3}ms, Wakes={4}, Reapplies={5}, ShieldPauses={6}" -f $stObj.State, $stObj.Detail, $(if ($stObj.PawnIoOpen) { "OPEN" } else { "CLOSED" }), $stObj.PhaseQuietMs, $stObj.SmartWakes, $stObj.Reapplies, $stObj.ShieldPauses)
+                $paceInfo = if ($stObj.Pace) { ", Pace=$($stObj.Pace)($($stObj.ActivePollMs)ms)" } else { "" }
+                Write-Output ("Live Engine : State={0} ({1}), PawnIO={2}{3}, PhaseQuiet={4}ms, Wakes={5}, Reapplies={6}, ShieldPauses={7}" -f $stObj.State, $stObj.Detail, $(if ($stObj.PawnIoOpen) { "OPEN" } else { "CLOSED" }), $paceInfo, $stObj.PhaseQuietMs, $stObj.SmartWakes, $stObj.Reapplies, $stObj.ShieldPauses)
             } catch { }
         } elseif ($procs.Count -eq 0 -and (Test-Path $StateFile)) {
             Remove-Item -Path $StateFile -Force -ErrorAction SilentlyContinue

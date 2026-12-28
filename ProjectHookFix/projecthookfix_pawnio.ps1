@@ -1,5 +1,5 @@
 # projecthookfix_pawnio.ps1 - Compal EC RAM 0x04 <- 0x08 (180W) or 0x0A (230W) via PawnIO + signed LpcACPIEC module
-# Version: 0.4.4-fork (based on upstream v0.3.0)
+# Version: 0.4.5-fork (based on upstream v0.3.0)
 # Compatible with Windows PowerShell 5.1 AND PowerShell 7+.
 # Run in an elevated shell:
 #   powershell.exe -ExecutionPolicy Bypass -File .\projecthookfix_pawnio.ps1
@@ -24,7 +24,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$ScriptVersion         = "0.4.4-fork"
+$ScriptVersion         = "0.4.5-fork"
 $UpstreamBaseVersion   = "0.3.0"
 $UpstreamRepo          = "Faxcon/acer-nitro-power-limit-unlock"
 
@@ -303,11 +303,11 @@ try {
             }
 
             if ($isDirectBin) {
-                Invoke-WebRequest -Uri $downloadUrl -OutFile $blob -UseBasicParsing
+                Invoke-WebRequest -Uri $downloadUrl -OutFile $blob -UseBasicParsing -TimeoutSec 30
             } else {
                 $tmpZip = Join-Path $env:TEMP ("pawnio_modules_" + [Guid]::NewGuid().ToString("N") + ".zip")
                 try {
-                    Invoke-WebRequest -Uri $downloadUrl -OutFile $tmpZip -UseBasicParsing
+                    Invoke-WebRequest -Uri $downloadUrl -OutFile $tmpZip -UseBasicParsing -TimeoutSec 30
                     $zip = [System.IO.Compression.ZipFile]::OpenRead($tmpZip)
                     try {
                         $entry = $zip.Entries | Where-Object { $_.Name -eq "LpcACPIEC.bin" } | Select-Object -First 1
@@ -368,6 +368,7 @@ try {
         $cs = @"
 using System;
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Threading;
 
@@ -400,7 +401,7 @@ public sealed class ProjectHookEcBridgeV3 {
         _in1[0] = port;
         UIntPtr ret;
         int hr = Execute(_h, "ioctl_pio_read", _in1, _sz1, _out1, _sz1, out ret);
-        if (hr < 0) throw new Exception(string.Format("ioctl_pio_read(0x{0:X2}) failed: 0x{1:X8}", port, hr));
+        if (hr < 0) throw new Exception(string.Format(CultureInfo.InvariantCulture, "ioctl_pio_read(0x{0:X2}) failed: 0x{1:X8}", port, hr));
         return (byte)_out1[0];
     }
 
@@ -409,11 +410,12 @@ public sealed class ProjectHookEcBridgeV3 {
         _in2[1] = val;
         UIntPtr ret;
         int hr = Execute(_h, "ioctl_pio_write", _in2, _sz2, _out1, UIntPtr.Zero, out ret);
-        if (hr < 0) throw new Exception(string.Format("ioctl_pio_write(0x{0:X2},0x{1:X2}) failed: 0x{2:X8}", port, val, hr));
+        if (hr < 0) throw new Exception(string.Format(CultureInfo.InvariantCulture, "ioctl_pio_write(0x{0:X2},0x{1:X2}) failed: 0x{2:X8}", port, val, hr));
     }
 
     public bool WaitIbfClear(int maxPolls) {
         for (int i = 0; i < maxPolls; i++) {
+            if (i > 0) Thread.SpinWait(64);
             byte s = ReadPort(0x66);
             LastStatus = s;
             if ((s & 0x02) == 0) return true;
@@ -423,6 +425,7 @@ public sealed class ProjectHookEcBridgeV3 {
 
     public bool WaitObfSet(int maxPolls) {
         for (int i = 0; i < maxPolls; i++) {
+            if (i > 0) Thread.SpinWait(64);
             byte s = ReadPort(0x66);
             LastStatus = s;
             if ((s & 0x01) != 0) return true;
@@ -436,6 +439,7 @@ public sealed class ProjectHookEcBridgeV3 {
             byte s = ReadPort(0x66);
             LastStatus = s;
             if ((s & EcBusyMask) == 0) {
+                Thread.SpinWait(128);
                 byte s2 = ReadPort(0x66);
                 LastStatus = s2;
                 if ((s2 & EcBusyMask) == 0) return true;
@@ -446,7 +450,9 @@ public sealed class ProjectHookEcBridgeV3 {
     }
 
     private bool BeginBurst() {
-        if (!WaitIbfClear(600)) return false;
+        byte pre = ReadPort(0x66);
+        LastStatus = pre;
+        if ((pre & EcBusyMask) != 0) return false;
         WritePort(0x66, 0x82);
         if (WaitObfSet(120)) ReadPort(0x62);
         return true;
@@ -527,7 +533,7 @@ public sealed class ProjectHookEcBridgeV3 {
                 if (wrote) return;
                 Thread.Sleep(5);
             }
-            throw new Exception(string.Format("WriteEcRam(0x{0:X2},0x{1:X2}) failed after 8 attempts (lastStatus=0x{2:X2})", addr, val, LastStatus));
+            throw new Exception(string.Format(CultureInfo.InvariantCulture, "WriteEcRam(0x{0:X2},0x{1:X2}) failed after 8 attempts (lastStatus=0x{2:X2})", addr, val, LastStatus));
         } finally {
             Thread.CurrentThread.Priority = prev;
         }

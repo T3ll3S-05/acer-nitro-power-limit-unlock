@@ -1,38 +1,32 @@
 # smbus_iin_daemon.ps1
-# Version: 0.4.4-fork (based on upstream v0.3.0)
+# Version: 0.4.5-fork (based on upstream v0.3.0)
 # SmbusIinFix - Compal EC SMBus SMPR Charger IC IIN_HOST Watchdog
 # Targets Acer Nitro ANV16-42 / ANV16-61 / ANV17-41 / ANV17-61 (KH62H / KH62K)
 # and Intel Compal variants (ANV16S-71 $KH63U / ANV16-71 $KH62T).
 # Keeps TI BQ24780S Charger IC IIN_HOST (reg 0x3F) raised via EC SMBus (SMPR 0x08/0x09)
 # using PawnIO + signed LpcACPIEC.bin (Core Isolation / Memory Integrity compatible).
 #
-# v0.4.4-fork Architecture (Total-DC On-Demand Smart Engine + OS Event Shield + Phase-Locked 2-Burst EC + Persistent Stats Logger):
-#   - Mode = "Smart" (default):
-#       * Idle / Light Use / Game Installs / Light Games (<102 W Est. DC): stays in EcoStandby with
-#         PawnIO handle CLOSED -> ZERO PawnIO IOCTLs, ZERO EC port 0x62/0x66 traffic, ZERO ACPI EventID 15.
-#       * Monitors real-time Total Est. DC power (APU/CPU RAPL Energy Meter + D0-only NVML dGPU +
-#         Battery Charge + 15 W platform overhead; seamless CPU%*0.80 fallback if Energy Meter is
-#         unavailable) and exact Battery Rate (mW) via native Windows APIs every 200 ms.
-#       * Total-DC 2-Tier + Predictive Ramp Wake:
-#           - Tier 1 (Instant, 0 ms): Real battery discharge >= 0.15 W, OR Est. DC >= 112 W (still ~15 W
-#             below the ~127 W stock cap), OR fast upward ramp (Est. DC >= 96 W with >= +15 W jump).
-#           - Tier 2 (Sustained, 400 ms / 2 ticks): Est. DC >= 102 W (~25 W below the ~127 W stock cap).
-#           - Ignores desktop bursts, game installs (~80-98 W DC), and light/menu games (<102 W DC) while
-#             guaranteeing 0.00 W battery drain under heavy load and dropping back to EcoStandby after 5 s.
+# v0.4.5-fork Architecture (Adaptive Dual-Pace Always-On Default + Thermal EC Guard + OS Event Shield + Phase-Locked 2-Burst EC):
+#   - Mode = "AlwaysOn" (default):
+#       * Keeps IIN_HOST raised continuously on barrel AC using Adaptive Dual-Pace polling:
+#           - Load Pace (150 ms + up to 3800 ms quiet): dGPU >= 28 W, Est. DC >= 78 W, +20 W ramp (>= 68 W),
+#             warm/hot silicon (>= 75 C GPU), or any discharge. Starts in Load Pace for 10 s calibration.
+#           - Idle Pace (500 ms interruptible in 100 ms zero-EC slices + up to 4200 ms quiet):
+#             desktop/browser/YouTube/external 4K TV (~90% less EC traffic than v0.3.0). Any load ramp,
+#             3D launch, discharge, or >= 40 mWh drop cancels the 500 ms wait in <= 100 ms immediately.
+#       * Thermal-Aggressive EC Guard: tightens quiet sleep to <= 2000 ms at >= 80 C GPU / >= 84 C CPU
+#         (<= 1200 ms at >= 84 C GPU / >= 88 C CPU) and resets PhaseQuiet on 2x consecutive early resets.
+#   - Mode = "Smart" (optional):
+#       * Zero EC / PawnIO traffic in EcoStandby; wakes on >= 112 W DC instant, +15 W ramp at >= 96 W,
+#         >= 0.15 W drain, >= 40 mWh drop, or sustained >= 102 W DC / (dGPU >= 28 W & Est. DC >= 74 W).
+#       * Adaptive cooldown: 5 s when closing a game; 20 s in-game grace when dGPU >= 25 W & Est. DC >= 65 W.
 #   - OS Event Shield (SystemEventShieldV1, Session-0 safe, zero EC calls):
 #       * Automatically closes PawnIO and pauses EC writes for 1.5-5 s during ACPI/EC storm events:
-#         Suspend/Resume (Modern Standby/Sleep), Lid Close/Open, Display Off/On, NitroSense /
-#         Windows Power Plan & Power Mode switches, Energy Saver toggle, Win+L Lock/Unlock, and
-#         Fast User Switching.
-#   - Mode = "AlwaysOn": keeps enforcement active continuously on barrel AC (still protected by
-#     PhaseLock + OS Event Shield).
-#   - Phase-Locked Self-Calibrating EC Engine (Active state):
-#       * Learns the laptop's real EC reset period (~5.6 s on ANV16-42 KH62H, ~5.4-7.9 s on $KH63U),
-#         sleeps silently with ZERO EC traffic for (T_min - 1100 ms) while watching OS battery rate
-#         and OS Event Shield every 200 ms, and wakes right before the EC reset for 150 ms polling.
-#       * Combined with SmbusIinEcBridgeV7 atomic 2-burst SMBus transactions + spin-throttled waits,
-#         reduces EC/PawnIO/ACPI traffic by 100% at idle and ~88-92% under full load while keeping
-#         0.00 W battery drain.
+#         Suspend/Resume, Lid (skipped with external monitor/TV), Display Off/On, NitroSense /
+#         Power Plan & Power Mode switches (ignores Windows Game Mode focus transitions mode >= 5),
+#         Energy Saver toggle, Win+L Lock/Unlock, and Fast User Switching.
+#   - Phase-Locked Self-Calibrating EC Engine (SmbusIinEcBridgeV7):
+#       * Atomic 2-burst SMBus transactions + spin-throttled waits + EC clock-edge sync (30-cycle window).
 
 param(
     [string]$ConfigPath = "",
@@ -41,7 +35,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$ScriptVersion       = "0.4.4-fork"
+$ScriptVersion       = "0.4.5-fork"
 $UpstreamBaseVersion = "0.3.0"
 
 $InstallDir     = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
@@ -76,6 +70,7 @@ $ProcessStartUtc = (Get-Process -Id $PID).StartTime.ToUniversalTime()
 
 # Retry, verification, and periodic telemetry settings
 $DefaultPollMs       = 150
+$DefaultIdlePollMs   = 500
 $MinPollMs           = 50
 $MaxPollMs           = 2000
 $MaxReadRetries      = 5
@@ -372,8 +367,9 @@ function Read-Config {
         Profile                = "160W"
         TargetWord             = [uint16]0x1000
         PollIntervalMs         = $DefaultPollMs
+        IdlePollIntervalMs     = $DefaultIdlePollMs
         StandbyIntervalMs      = 1500
-        Mode                   = "Smart"
+        Mode                   = "AlwaysOn"
         WakeDcWatts            = 102.0
         IdleCooldownSec        = 5
         PhaseLockEnabled       = $true
@@ -397,6 +393,7 @@ function Read-Config {
             }
         }
         if ($null -ne $raw.PollIntervalMs)         { $cfg.PollIntervalMs         = [int]$raw.PollIntervalMs }
+        if ($null -ne $raw.IdlePollIntervalMs)     { $cfg.IdlePollIntervalMs     = [int]$raw.IdlePollIntervalMs }
         if ($null -ne $raw.StandbyIntervalMs)      { $cfg.StandbyIntervalMs      = [int]$raw.StandbyIntervalMs }
         if ($raw.Mode)                             { $cfg.Mode                   = ([string]$raw.Mode).Trim() }
         if ($null -ne $raw.WakeDcWatts)            { $cfg.WakeDcWatts            = [double]$raw.WakeDcWatts }
@@ -415,7 +412,7 @@ function Read-Config {
     $cfg.Profile = Get-ProfileNameFromWord -WordVal $cfg.TargetWord -FallbackName $cfg.Profile
 
     if ($cfg.Mode -notin @("Smart", "AlwaysOn")) {
-        $cfg.Mode = "Smart"
+        $cfg.Mode = "AlwaysOn"
     }
     if ($cfg.WakeDcWatts     -lt 70.0 -or $cfg.WakeDcWatts     -gt 120.0) { $cfg.WakeDcWatts     = 102.0 }
     if ($cfg.IdleCooldownSec -lt 3    -or $cfg.IdleCooldownSec -gt 300)   { $cfg.IdleCooldownSec = 5 }
@@ -433,6 +430,9 @@ function Read-Config {
     }
     if ($cfg.PollIntervalMs -lt $MinPollMs -or $cfg.PollIntervalMs -gt $MaxPollMs) {
         $cfg.PollIntervalMs = $DefaultPollMs
+    }
+    if ($cfg.IdlePollIntervalMs -lt $cfg.PollIntervalMs -or $cfg.IdlePollIntervalMs -gt 1000) {
+        $cfg.IdlePollIntervalMs = [Math]::Max($cfg.PollIntervalMs, $DefaultIdlePollMs)
     }
     if ($cfg.StandbyIntervalMs -lt 500 -or $cfg.StandbyIntervalMs -gt 10000) {
         $cfg.StandbyIntervalMs = 1500
@@ -590,6 +590,7 @@ public sealed class SystemEventShieldV1 : IDisposable {
     private long _pauseUntilMs = 0;
     private string _pauseReason = "";
     private bool _isSuspended = false;
+    private int _suspendTickCount = 0;
     private bool _resumeDetected = false;
     private bool _displayOff = false;
     private int _pauseEventCount = 0;
@@ -605,6 +606,7 @@ public sealed class SystemEventShieldV1 : IDisposable {
     private bool _hasConsoleSid = false; private uint _lastConsoleSid = 0;
     private bool _hasLockFlags  = false; private int _lastLockFlags = -1;
     private bool _hasActiveSch  = false; private Guid _lastActiveSch = Guid.Empty;
+    private long _lastPollTransMs = -1000L;
 
     public bool IsDisplayOff { get { lock (_sync) { return _displayOff; } } }
     public bool IsSuspended  { get { lock (_sync) { return _isSuspended; } } }
@@ -654,6 +656,9 @@ public sealed class SystemEventShieldV1 : IDisposable {
 
     private void OnEffectivePowerModeCallback(int mode, IntPtr context) {
         try {
+            // Ignore Windows Game Mode (5) and Mixed Reality (6) foreground focus transitions:
+            // Alt+Tab / fullscreen toggles fire these repeatedly without modifying EC power profiles.
+            if (mode >= 5) return;
             lock (_sync) {
                 if (_disposed) return;
                 if (!_hasEffMode) {
@@ -710,11 +715,13 @@ public sealed class SystemEventShieldV1 : IDisposable {
 
                 if (type == PBT_APMSUSPEND) {
                     _isSuspended = true;
+                    _suspendTickCount = 0;
                     TriggerPauseLocked(60000, "System Suspend / Modern Standby");
                     return 0;
                 }
                 if (type == PBT_APMRESUMESUSPEND || type == PBT_APMRESUMEAUTOMATIC) {
                     _isSuspended = false;
+                    _suspendTickCount = 0;
                     _resumeDetected = true;
                     // Explicitly replace the 60s suspend hold with a crisp 3.5s settle window
                     _pauseUntilMs = _sw.ElapsedMilliseconds + 3500;
@@ -735,8 +742,21 @@ public sealed class SystemEventShieldV1 : IDisposable {
                         } else if (val != _lastDispState) {
                             _lastDispState = val;
                             _displayOff = (val == 0);
-                            if (val == 0) TriggerPauseLocked(2500, "Display Off");
-                            else if (val == 1) TriggerPauseLocked(1500, "Display Wake");
+                            if (val == 0) {
+                                TriggerPauseLocked(2500, "Display Off");
+                            } else if (val == 1) {
+                                if (_isSuspended) {
+                                    // Display cannot wake while suspended -> recover immediately if resume callback was missed
+                                    _isSuspended = false;
+                                    _suspendTickCount = 0;
+                                    _resumeDetected = true;
+                                    _pauseUntilMs = _sw.ElapsedMilliseconds + 3500;
+                                    _pauseReason = "System Resume Settle";
+                                    _pauseEventCount++;
+                                } else {
+                                    TriggerPauseLocked(1500, "Display Wake");
+                                }
+                            }
                         }
                     } else if (pg == GuidScheme && dlen >= 16) {
                         Guid sg = (Guid)Marshal.PtrToStructure(IntPtr.Add(setting, 20), typeof(Guid));
@@ -791,6 +811,10 @@ public sealed class SystemEventShieldV1 : IDisposable {
     }
 
     private void PollTransitionsInternal(bool baselineOnly) {
+        long nowMs = _sw.ElapsedMilliseconds;
+        if (!baselineOnly && (nowMs - _lastPollTransMs) < 250) return;
+        _lastPollTransMs = nowMs;
+
         // 1. Active Console Session ID (detects Fast User Switching in Session 0 SYSTEM)
         uint sid = 0xFFFFFFFF;
         try { sid = WTSGetActiveConsoleSessionId(); } catch { }
@@ -861,13 +885,47 @@ public sealed class SystemEventShieldV1 : IDisposable {
         }
     }
 
+    public void OnWallOrMonoJumpDetected() {
+        lock (_sync) {
+            if (_disposed) return;
+            if (_isSuspended) {
+                _isSuspended = false;
+                _suspendTickCount = 0;
+                _resumeDetected = true;
+                _pauseUntilMs = _sw.ElapsedMilliseconds + 3500;
+                _pauseReason = "System Resume Settle";
+                _pauseEventCount++;
+            } else if (_sw.ElapsedMilliseconds < _pauseUntilMs) {
+                // Preserve wake/resume detection even when an overlapping pause (e.g. Display Wake) delays the loop
+                _resumeDetected = true;
+            }
+        }
+    }
+
     public bool IsPaused(out string reason, out int remainingMs) {
         lock (_sync) {
             if (_isSuspended) {
+                if (!_displayOff) {
+                    _suspendTickCount++;
+                    // ~15s of continuous live ticks with display ON -> aborted suspend / missed resume callback
+                    if (_suspendTickCount >= 75) {
+                        _isSuspended = false;
+                        _suspendTickCount = 0;
+                        _resumeDetected = true;
+                        _pauseUntilMs = _sw.ElapsedMilliseconds + 3500;
+                        _pauseReason = "System Resume Settle";
+                        reason = _pauseReason;
+                        remainingMs = 3500;
+                        return true;
+                    }
+                } else {
+                    _suspendTickCount = 0;
+                }
                 reason = "System Suspend / Modern Standby";
                 remainingMs = 5000;
                 return true;
             }
+            _suspendTickCount = 0;
             long now = _sw.ElapsedMilliseconds;
             if (now < _pauseUntilMs) {
                 reason = _pauseReason;
@@ -1049,6 +1107,9 @@ public sealed class SystemPowerTelemetryV1 : IDisposable {
     // Throttle PDH Energy Meter queries (>= 350 ms apart) so rapid Active polls never read delta=0 (0.0W glitch)
     private readonly Stopwatch _pdhSw = Stopwatch.StartNew();
     private long _lastPdhMs = -1000L;
+    private long _lastNvmlAuxMs = -1000L;
+    private int _cachedDgpuUtil = 0;
+    private int _cachedDgpuTemp = 0;
     private double _cachedApuW = -1.0;
     private double _cachedPkgW = -1.0;
     private double _cachedTotalW = -1.0;
@@ -1137,6 +1198,9 @@ public sealed class SystemPowerTelemetryV1 : IDisposable {
         }
         _nvmlInited = false;
         _nvmlDev = IntPtr.Zero;
+        _cachedDgpuUtil = 0;
+        _cachedDgpuTemp = 0;
+        _lastNvmlAuxMs = -1000L;
     }
 
     private void InitNvmlIfAwake() {
@@ -1273,13 +1337,21 @@ public sealed class SystemPowerTelemetryV1 : IDisposable {
                     // Driver reset or GPU entered sleep -> re-init lazily next time awake
                     ShutdownNvml();
                 }
-                if (_nvmlInited && _nvmlGetUtil != null) {
-                    NvmlUtilization u;
-                    if (_nvmlGetUtil(_nvmlDev, out u) == 0) s.DgpuUtilPct = (int)u.gpu;
-                }
-                if (_nvmlInited && _nvmlGetTemp != null) {
-                    uint tc;
-                    if (_nvmlGetTemp(_nvmlDev, 0, out tc) == 0) s.DgpuTempC = (int)tc;
+                if (_nvmlInited && (_nvmlGetUtil != null || _nvmlGetTemp != null)) {
+                    long auxNowMs = _pdhSw.ElapsedMilliseconds;
+                    if ((auxNowMs - _lastNvmlAuxMs) >= 500) {
+                        _lastNvmlAuxMs = auxNowMs;
+                        if (_nvmlGetUtil != null) {
+                            NvmlUtilization u;
+                            if (_nvmlGetUtil(_nvmlDev, out u) == 0) _cachedDgpuUtil = (int)u.gpu;
+                        }
+                        if (_nvmlGetTemp != null) {
+                            uint tc;
+                            if (_nvmlGetTemp(_nvmlDev, 0, out tc) == 0) _cachedDgpuTemp = (int)tc;
+                        }
+                    }
+                    s.DgpuUtilPct = _cachedDgpuUtil;
+                    s.DgpuTempC = _cachedDgpuTemp;
                 }
             }
         }
@@ -1705,13 +1777,16 @@ function Publish-DaemonState {
         [int]$Reapplies = 0,
         [int]$SmartWakes = 0,
         [int]$ShieldPauses = 0,
-        [bool]$PawnIoOpen = $false
+        [bool]$PawnIoOpen = $false,
+        [string]$Pace = "",
+        [int]$ActivePollMs = 150
     )
     if ($DiagnosticOnly) { return }
     $reapplyBucket = [int][Math]::Floor($Reapplies / 5)
-    $key = "$StateName|$Detail|$($cfg.Profile)|$($cfg.Mode)|$PhaseQuietMs|$PawnIoOpen|$reapplyBucket|$SmartWakes|$ShieldPauses"
+    $key = "$StateName|$Detail|$($cfg.Profile)|$($cfg.Mode)|$Pace|$ActivePollMs|$PhaseQuietMs|$PawnIoOpen|$reapplyBucket|$SmartWakes|$ShieldPauses"
     if ($key -eq $script:LastPublishedStateKey) { return }
-    $script:LastPublishedStateKey = $key
+    $tmpState = $StateFile + ".tmp"
+    $moved = $false
     try {
         $obj = [ordered]@{
             Version      = $ScriptVersion
@@ -1720,6 +1795,8 @@ function Publish-DaemonState {
             Detail       = $Detail
             Profile      = $cfg.Profile
             Mode         = $cfg.Mode
+            Pace         = $Pace
+            ActivePollMs = $ActivePollMs
             PhaseQuietMs = $PhaseQuietMs
             PawnIoOpen   = $PawnIoOpen
             Reapplies    = $Reapplies
@@ -1729,10 +1806,24 @@ function Publish-DaemonState {
         }
         $json = $obj | ConvertTo-Json -Compress
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-        $tmpState = $StateFile + ".tmp"
         [System.IO.File]::WriteAllText($tmpState, $json, $utf8NoBom)
-        Move-Item -Path $tmpState -Destination $StateFile -Force -ErrorAction SilentlyContinue
-    } catch { }
+        for ($mvTry = 1; $mvTry -le 2; $mvTry++) {
+            try {
+                Move-Item -Path $tmpState -Destination $StateFile -Force -ErrorAction Stop
+                $moved = $true
+                break
+            } catch {
+                if ($mvTry -lt 2) { Start-Sleep -Milliseconds 25 }
+            }
+        }
+        if ($moved) {
+            $script:LastPublishedStateKey = $key
+        }
+    } catch { } finally {
+        if ((-not $moved) -and (Test-Path $tmpState)) {
+            Remove-Item -Path $tmpState -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 function Get-EffectiveDcWatts {
@@ -1775,10 +1866,69 @@ function Test-SmartDemandInstantWake {
     return $false
 }
 
+function Test-ThermalAggressiveZone {
+    param([PowerTelemetrySample]$Sample)
+    if ($Sample.HasNvml -and $Sample.DgpuAwake -and $Sample.DgpuTempC -ge 80) { return $true }
+    if ($Sample.HasCpuTemp -and $Sample.CpuTempC -ge 84.0) { return $true }
+    return $false
+}
+
+function Test-ThermalVeryHotZone {
+    param([PowerTelemetrySample]$Sample)
+    if ($Sample.HasNvml -and $Sample.DgpuAwake -and $Sample.DgpuTempC -ge 84) { return $true }
+    if ($Sample.HasCpuTemp -and $Sample.CpuTempC -ge 88.0) { return $true }
+    return $false
+}
+
+function Test-ActiveLoadPace {
+    param(
+        [PowerTelemetrySample]$Sample,
+        [double]$PrevEffectiveDc = -1.0
+    )
+    if ($Sample.BatteryDischarging -or ($Sample.DischargeWatts -ge 0.10)) { return $true }
+    if (Test-ThermalAggressiveZone -Sample $Sample) { return $true }
+    if ($Sample.HasNvml -and $Sample.DgpuAwake -and $Sample.DgpuTempC -ge 75) { return $true }
+    if ($Sample.DgpuAwake -and $Sample.HasNvml -and $Sample.DgpuWatts -ge 28.0) { return $true }
+    if ($Sample.DgpuAwake -and (-not $Sample.HasNvml)) {
+        if ($Sample.HasEnergyMeter -and $Sample.EstimatedDcWatts -ge 60.0) { return $true }
+        if ((-not $Sample.HasEnergyMeter) -and $Sample.CpuPercent -ge 40.0) { return $true }
+    }
+    $effDc = Get-EffectiveDcWatts -Sample $Sample
+    if ($effDc -ge 78.0) { return $true }
+    if (($PrevEffectiveDc -ge 0.0) -and ($effDc -ge 68.0) -and (($effDc - $PrevEffectiveDc) -ge 20.0)) { return $true }
+    return $false
+}
+
+function Get-ActiveQuietTargetMs {
+    param(
+        [bool]$PhaseSynced,
+        [int]$LoadQuietMs,
+        [int]$IdleQuietMs,
+        [bool]$IsLoadPace,
+        [bool]$HotEc,
+        [bool]$VeryHotEc
+    )
+    if (-not $PhaseSynced) { return 0 }
+    if ($VeryHotEc) { return [Math]::Min($LoadQuietMs, 1200) }
+    if ($HotEc) { return [Math]::Min($LoadQuietMs, 2000) }
+    if ($IsLoadPace) { return $LoadQuietMs }
+    return $IdleQuietMs
+}
+
+function Get-ActivePaceInfo {
+    param(
+        [bool]$IsLoadPace,
+        [bool]$HotEc,
+        [hashtable]$Config
+    )
+    $tag  = if ($HotEc) { "Thermal" } elseif ($IsLoadPace) { "Load" } else { "Idle" }
+    $poll = if ($IsLoadPace) { $Config.PollIntervalMs } else { $Config.IdlePollIntervalMs }
+    return @{ Tag = $tag; PollMs = $poll; Detail = "Enforcing $($Config.Profile) [$tag ${poll}ms]" }
+}
+
 function Test-SmartDemandSustainedWake {
     param([PowerTelemetrySample]$Sample, [hashtable]$Config)
-    # Tier 2 (2 consecutive samples = 400 ms debounce): Pure Total-DC gate!
-    # Ignores CPU/GPU spikes, game installs (~80-98 W DC), and light games (<102 W DC) that never approach the ~127 W cap.
+    # Tier 2 (2 consecutive samples = 400 ms debounce): Total-DC gate + 3D/emulator guard (PCSX2 dead zone fix)
     if ($Sample.DgpuAwake -and (-not $Sample.HasNvml)) {
         if ($Sample.HasEnergyMeter -and ($Sample.SocWatts -ge 45.0 -or $Sample.EstimatedDcWatts -ge 75.0)) { return $true }
         return $false
@@ -1786,6 +1936,7 @@ function Test-SmartDemandSustainedWake {
 
     $effDc = Get-EffectiveDcWatts -Sample $Sample
     if ($effDc -ge $Config.WakeDcWatts) { return $true }
+    if ($Sample.DgpuAwake -and $Sample.HasNvml -and $Sample.DgpuWatts -ge 28.0 -and $effDc -ge 74.0) { return $true }
     return $false
 }
 
@@ -1811,6 +1962,7 @@ function Test-SmartDemandHold {
     $effDc = Get-EffectiveDcWatts -Sample $Sample
     $holdDc = [Math]::Max(60.0, $Config.WakeDcWatts - 12.0)
     if ($effDc -ge $holdDc) { return $true }
+    if ($Sample.DgpuAwake -and $Sample.HasNvml -and $Sample.DgpuWatts -ge 25.0 -and $effDc -ge 68.0) { return $true }
     return $false
 }
 
@@ -1818,9 +1970,10 @@ function Get-EffectiveCooldownMs {
     param([PowerTelemetrySample]$Sample, [hashtable]$Config)
     $baseMs = $Config.IdleCooldownSec * 1000
     # Adaptive in-game grace: while a 3D game/emulator is still actively rendering in a menu/cutscene
-    # (dGPU >= 22W AND EstDC >= 72W), extend cooldown to 20s to avoid dozens of Eco<->Active flaps.
-    # Closing the game (dGPU < 22W or EstDC < 72W) still drops to EcoStandby in 5s flat!
-    if ($Sample.DgpuAwake -and $Sample.DgpuWatts -ge 22.0 -and $Sample.EstimatedDcWatts -ge 72.0) {
+    # (dGPU >= 25W AND EffDC >= 65W; safely above ~20-23W external 4K HDMI desktop idle), extend cooldown to 20s.
+    # Closing the game (dGPU < 25W or EffDC < 65W) still drops to EcoStandby in 5s flat!
+    $effDc = Get-EffectiveDcWatts -Sample $Sample
+    if ($Sample.DgpuAwake -and $Sample.DgpuWatts -ge 25.0 -and $effDc -ge 65.0) {
         return [Math]::Max($baseMs, 20000)
     }
     return $baseMs
@@ -1868,6 +2021,8 @@ function New-StatsTracker {
         LastFlushMonoMs    = $NowMonoMs
         LastCsvMonoMs      = $NowMonoMs
         TimeActiveSec      = 0.0
+        TimeActiveLoadSec  = 0.0
+        TimeActiveIdleSec  = 0.0
         TimeEcoStandbySec  = 0.0
         TimeStandbySec     = 0.0
         TimeEventPausedSec = 0.0
@@ -1937,6 +2092,8 @@ function Flush-DaemonStats {
             LastUpdatedLocal   = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
             UptimeSec          = [Math]::Round($totalSec, 1)
             TimeActiveSec      = [Math]::Round($Tracker.TimeActiveSec, 1)
+            TimeActiveLoadSec  = [Math]::Round($Tracker.TimeActiveLoadSec, 1)
+            TimeActiveIdleSec  = [Math]::Round($Tracker.TimeActiveIdleSec, 1)
             TimeEcoStandbySec  = [Math]::Round($Tracker.TimeEcoStandbySec, 1)
             TimeStandbySec     = [Math]::Round($Tracker.TimeStandbySec, 1)
             TimeEventPausedSec = [Math]::Round($Tracker.TimeEventPausedSec, 1)
@@ -2050,7 +2207,11 @@ function Record-StatsSample {
     $Tracker.LastSampleMonoMs = $NowMonoMs
 
     switch ($StateName) {
-        "Active"      { $Tracker.TimeActiveSec      += $dtSec }
+        "Active" {
+            $Tracker.TimeActiveSec += $dtSec
+            if ($StateDetail -like "*Idle*") { $Tracker.TimeActiveIdleSec += $dtSec }
+            else { $Tracker.TimeActiveLoadSec += $dtSec }
+        }
         "EcoStandby"  { $Tracker.TimeEcoStandbySec  += $dtSec }
         "EventPaused" { $Tracker.TimeEventPausedSec += $dtSec }
         default       { $Tracker.TimeStandbySec     += $dtSec }
@@ -2079,16 +2240,17 @@ function Record-StatsSample {
     $cleanOver  = 15.0 + $(if ($cleanMeasW -gt 60.0) { ($cleanMeasW - 60.0) * 0.06 } else { 0.0 })
     $estDcW     = $cleanMeasW + $cleanOver
 
+    $isLoadSample = ($StateName -eq "Active") -and (($cfg.Mode -ne "AlwaysOn") -or ($StateDetail -notlike "*Idle*"))
     $prevSilMax = $Tracker.Silicon.Max
     if ($Sample.HasEnergyMeter -or $Sample.SocWatts -gt 0.05) {
         Add-StatsVal -Bucket $Tracker.Apu -Val $Sample.SocWatts -NowUtc $nowUtc
         Add-StatsVal -Bucket $Tracker.MinBuf.Apu -Val $Sample.SocWatts
-        if ($StateName -eq "Active") { Add-StatsVal -Bucket $Tracker.ActApu -Val $Sample.SocWatts -NowUtc $nowUtc }
+        if ($isLoadSample) { Add-StatsVal -Bucket $Tracker.ActApu -Val $Sample.SocWatts -NowUtc $nowUtc }
     }
     if ($Sample.HasNvml -or (-not $Sample.DgpuAwake)) {
         Add-StatsVal -Bucket $Tracker.Dgpu -Val $Sample.DgpuWatts -NowUtc $nowUtc
         Add-StatsVal -Bucket $Tracker.MinBuf.Dgpu -Val $Sample.DgpuWatts
-        if ($StateName -eq "Active") { Add-StatsVal -Bucket $Tracker.ActDgpu -Val $Sample.DgpuWatts -NowUtc $nowUtc }
+        if ($isLoadSample) { Add-StatsVal -Bucket $Tracker.ActDgpu -Val $Sample.DgpuWatts -NowUtc $nowUtc }
     }
     Add-StatsVal -Bucket $Tracker.Silicon -Val $siliconW -NowUtc $nowUtc
     Add-StatsVal -Bucket $Tracker.SysDc   -Val $sysDcW   -NowUtc $nowUtc
@@ -2096,7 +2258,7 @@ function Record-StatsSample {
     Add-StatsVal -Bucket $Tracker.MinBuf.Silicon -Val $siliconW
     Add-StatsVal -Bucket $Tracker.MinBuf.SysDc   -Val $sysDcW
     Add-StatsVal -Bucket $Tracker.MinBuf.EstDc   -Val $estDcW
-    if ($StateName -eq "Active") {
+    if ($isLoadSample) {
         Add-StatsVal -Bucket $Tracker.ActSilicon -Val $siliconW -NowUtc $nowUtc
         Add-StatsVal -Bucket $Tracker.ActSysDc   -Val $sysDcW   -NowUtc $nowUtc
         Add-StatsVal -Bucket $Tracker.ActEstDc   -Val $estDcW   -NowUtc $nowUtc
@@ -2469,7 +2631,7 @@ try {
     Start-Sleep -Milliseconds 400
     $initTele = $telemetry.Sample()
 
-    Write-Log ("DAEMON STARTED (v{0}, PID={1}): Profile={2}, Target=0x{3:X4} ({4}), Mode={5}, PhaseLock={6}, EventShield={7} ({8} OS hooks), ActivePoll={9}ms, WakeDC>={10:F0}W (Instant>={11:F0}W, Hold>={12:F0}W, Cooldown={13}s)" -f $ScriptVersion, $PID, $cfg.Profile, $cfg.TargetWord, $targetDesc, $cfg.Mode, $cfg.PhaseLockEnabled, $cfg.EventShieldEnabled, $(if ($null -ne $eventShield) { $eventShield.RegisteredCallbacks } else { 0 }), $cfg.PollIntervalMs, $cfg.WakeDcWatts, [Math]::Min(122.0, $cfg.WakeDcWatts + 10.0), [Math]::Max(60.0, $cfg.WakeDcWatts - 12.0), $cfg.IdleCooldownSec)
+    Write-Log ("DAEMON STARTED (v{0}, PID={1}): Profile={2}, Target=0x{3:X4} ({4}), Mode={5}, DualPace=True, PhaseLock={6}, EventShield={7} ({8} OS hooks), LoadPoll={9}ms, IdlePoll={10}ms, WakeDC>={11:F0}W (Cooldown={12}s)" -f $ScriptVersion, $PID, $cfg.Profile, $cfg.TargetWord, $targetDesc, $cfg.Mode, $cfg.PhaseLockEnabled, $cfg.EventShieldEnabled, $(if ($null -ne $eventShield) { $eventShield.RegisteredCallbacks } else { 0 }), $cfg.PollIntervalMs, $cfg.IdlePollIntervalMs, $cfg.WakeDcWatts, $cfg.IdleCooldownSec)
     Write-Log ("ZERO-EC SENSORS: EnergyMeter={0}, NVML={1}, Live APU={2:F1}W, dGPU={3:F1}W, Batt={4:+0.00;-0.00;0.00}W, EstDC={5:F1}W" -f $initTele.HasEnergyMeter, $initTele.HasNvml, $initTele.SocWatts, $initTele.DgpuWatts, $initTele.BatteryRateWatts, $initTele.EstimatedDcWatts)
     if ($cfg.TargetWord -gt $modelGuidance.Max180BrickWord) {
         Write-Log "SAFETY NOTICE: 180W profile (0x1200) REQUIRES a 230W barrel adapter. Do NOT use a 135W or 180W brick with 0x1200." "WARN"
@@ -2487,12 +2649,47 @@ try {
     $lastHighLoadMonoMs   = $monoSw.ElapsedMilliseconds
 
     # Phase-lock reset period tracker (learns actual EC reset interval ~5.6s on KH62H)
-    $resetIntervals       = New-Object 'System.Collections.Generic.List[int]'
-    $lastReapplyMonoMs    = -1L
-    $phaseQuietMs         = 0
-    $phaseSynced          = $false
-    $pollsSinceReapply    = 0
-    $didPhaseQuietSleep   = $false
+    $resetIntervals         = New-Object 'System.Collections.Generic.List[int]'
+    $lastReapplyMonoMs      = -1L
+    $phaseQuietMs           = 0
+    $idlePhaseQuietMs       = 0
+    $phaseSynced            = $false
+    $pollsSinceReapply      = 0
+    $didPhaseQuietSleep     = $false
+    $lastQuietElapsedMs     = 0
+    $consecutiveEarlyResets = 0
+    $quietAbortedForDrain   = $false
+    $lastLoadPaceMonoMs     = $monoSw.ElapsedMilliseconds
+    $isLoadPace             = $true
+    $lastPollUsedIdlePace   = $false
+    $prevActiveEffDc        = -1.0
+    $lastPublishedPaceTag   = ""
+    $ecoPeakRemMwh          = [uint32]0
+    $paceTag                = "Load"
+    $curActivePollMs        = $cfg.PollIntervalMs
+
+    # Shared parameterless state-reset scriptblocks (dot-sourced to mutate enclosing loop scope cleanly)
+    $resetPhaseState = {
+        $lastReapplyMonoMs      = -1L
+        $phaseSynced            = $false
+        $pollsSinceReapply      = 0
+        $didPhaseQuietSleep     = $false
+        $lastQuietElapsedMs     = 0
+        $consecutiveEarlyResets = 0
+        $quietAbortedForDrain   = $false
+        $lastPollUsedIdlePace   = $false
+        $lastLoadPaceMonoMs     = $monoSw.ElapsedMilliseconds
+        $isLoadPace             = $true
+        $prevActiveEffDc        = -1.0
+        $lastPublishedPaceTag   = ""
+        $ecoPeakRemMwh          = [uint32]0
+    }
+    $resetPhaseStateFull = {
+        . $resetPhaseState
+        $resetIntervals.Clear()
+        $phaseQuietMs     = 0
+        $idlePhaseQuietMs = 0
+    }
 
     $activeTickCount        = 0
     $consecutiveErrors      = 0
@@ -2527,7 +2724,7 @@ try {
     } else {
         $state = "Active"
         $lastHighLoadMonoMs = $monoSw.ElapsedMilliseconds
-        Publish-DaemonState -StateName "Active" -Detail ("Enforcing " + $cfg.Profile) -PawnIoOpen $true
+        Publish-DaemonState -StateName "Active" -Detail ("Enforcing " + $cfg.Profile + " [Load " + $cfg.PollIntervalMs + "ms]") -PawnIoOpen $true -Pace "Load" -ActivePollMs $cfg.PollIntervalMs
     }
     Flush-DaemonStats -Tracker $statsTracker -CurrentState $state -CurrentDetail ("Initialized " + $cfg.Profile)
 
@@ -2551,6 +2748,10 @@ try {
         $lastWallUtc = $nowWallUtc
         $lastMonoMs  = $nowMonoMs
 
+        if (($wallJumpS -gt 10.0 -or $monoJumpS -gt 10.0) -and $cfg.EventShieldEnabled -and ($null -ne $eventShield)) {
+            $eventShield.OnWallOrMonoJumpDetected()
+        }
+
         # OS Event Shield check (Zero-EC): immediately closes PawnIO & pauses during Suspend/Resume,
         # Lid Close/Open, Display Off/Wake, NitroSense / Power Plan switch, Win+L Lock, Fast User Switch!
         $shieldResumeNeeded = $false
@@ -2563,10 +2764,7 @@ try {
                 if ((-not $wasShieldPaused) -or ($shReason -ne $lastShieldReason)) {
                     $wasShieldPaused  = $true
                     $lastShieldReason = $shReason
-                    $lastReapplyMonoMs = -1L
-                    $phaseSynced = $false
-                    $pollsSinceReapply = 0
-                    $didPhaseQuietSleep = $false
+                    . $resetPhaseState
                     $smartWakeStreak = 0
                     $smartNoSensorStreak = 0
                     $prevEffectiveDc = -1.0
@@ -2584,16 +2782,33 @@ try {
                     Write-Log ("EVENT SHIELD RESUME: '{0}' settled; resuming {1} engine." -f $lastShieldReason, $cfg.Mode)
                 }
                 $lastShieldReason = ""
-                if ((-not $shieldResumeNeeded) -and $state -eq "Active" -and $cfg.Mode -eq "Smart") {
-                    # Re-evaluate load cleanly after OS transition so we never wake PawnIO unnecessarily
-                    $postShieldTele = $telemetry.Sample()
-                    if (-not (Test-SmartDemandWake -Sample $postShieldTele -Config $cfg)) {
-                        $state = "EcoStandby"
-                        if ($bridge.IsOpen) { $bridge.Dispose() }
-                        Publish-DaemonState -StateName "EcoStandby" -Detail "Post-Event Idle (0 EC calls)" -PhaseQuietMs $phaseQuietMs -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $eventShield.PauseEventCount -PawnIoOpen $false
-                    } else {
+                if (-not $shieldResumeNeeded) {
+                    $shCount = $eventShield.PauseEventCount
+                    if ($state -eq "Active" -and $cfg.Mode -eq "Smart") {
+                        # Re-evaluate load cleanly after OS transition so we never wake PawnIO unnecessarily
+                        $postShieldTele = $telemetry.Sample()
+                        if (-not (Test-SmartDemandWake -Sample $postShieldTele -Config $cfg)) {
+                            $state = "EcoStandby"
+                            if ($bridge.IsOpen) { $bridge.Dispose() }
+                            Publish-DaemonState -StateName "EcoStandby" -Detail "Post-Event Idle (0 EC calls)" -PhaseQuietMs $phaseQuietMs -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $false
+                            Flush-DaemonStats -Tracker $statsTracker -CurrentState "EcoStandby" -CurrentDetail "Post-Event Idle"
+                        } else {
+                            $lastHighLoadMonoMs = $monoSw.ElapsedMilliseconds
+                            $logNextEnforce = $true
+                            Publish-DaemonState -StateName "Active" -Detail ("Enforcing " + $cfg.Profile + " [Load " + $cfg.PollIntervalMs + "ms]") -PhaseQuietMs 0 -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $bridge.IsOpen -Pace "Load" -ActivePollMs $cfg.PollIntervalMs
+                            Flush-DaemonStats -Tracker $statsTracker -CurrentState "Active" -CurrentDetail ("Enforcing " + $cfg.Profile + " [Load " + $cfg.PollIntervalMs + "ms]")
+                        }
+                    } elseif ($state -eq "Active") {
                         $lastHighLoadMonoMs = $monoSw.ElapsedMilliseconds
                         $logNextEnforce = $true
+                        Publish-DaemonState -StateName "Active" -Detail ("Enforcing " + $cfg.Profile + " [Load " + $cfg.PollIntervalMs + "ms]") -PhaseQuietMs 0 -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $bridge.IsOpen -Pace "Load" -ActivePollMs $cfg.PollIntervalMs
+                        Flush-DaemonStats -Tracker $statsTracker -CurrentState "Active" -CurrentDetail ("Enforcing " + $cfg.Profile + " [Load " + $cfg.PollIntervalMs + "ms]")
+                    } elseif ($state -eq "EcoStandby") {
+                        Publish-DaemonState -StateName "EcoStandby" -Detail "Idle / Light Load (0 EC calls)" -PhaseQuietMs $phaseQuietMs -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $false
+                        Flush-DaemonStats -Tracker $statsTracker -CurrentState "EcoStandby" -CurrentDetail "Idle / Light Load"
+                    } else {
+                        Publish-DaemonState -StateName "Standby" -Detail "Standby (Post-Event)" -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $bridge.IsOpen -Pace "Standby" -ActivePollMs $cfg.StandbyIntervalMs
+                        Flush-DaemonStats -Tracker $statsTracker -CurrentState "Standby" -CurrentDetail "Standby (Post-Event)"
                     }
                 }
             } elseif ($eventShield.ConsumeResumeFlag()) {
@@ -2623,12 +2838,7 @@ try {
                 }
                 $consecutiveErrors = 0
                 $activeTickCount = 0
-                $resetIntervals.Clear()
-                $lastReapplyMonoMs = -1L
-                $phaseQuietMs = 0
-                $phaseSynced = $false
-                $pollsSinceReapply = 0
-                $didPhaseQuietSleep = $false
+                . $resetPhaseStateFull
                 $logNextEnforce = $true
                 $lastStatusLogMs = $monoSw.ElapsedMilliseconds
 
@@ -2637,7 +2847,7 @@ try {
                 if (-not $resumeDiag.OnBarrelAc) {
                     $state = "Standby"
                     $bridge.Dispose()
-                    Publish-DaemonState -StateName "Standby" -Detail "Post-Resume Standby" -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $false
+                    Publish-DaemonState -StateName "Standby" -Detail "Post-Resume Standby" -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $false -Pace "Standby" -ActivePollMs $cfg.StandbyIntervalMs
                 } elseif ($cfg.Mode -eq "Smart" -and (-not (Test-SmartDemandWake -Sample $resTele -Config $cfg))) {
                     $state = "EcoStandby"
                     $bridge.Dispose()
@@ -2646,13 +2856,17 @@ try {
                 } else {
                     $state = "Active"
                     $lastHighLoadMonoMs = $monoSw.ElapsedMilliseconds
-                    Publish-DaemonState -StateName "Active" -Detail ("Enforcing " + $cfg.Profile) -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $true
+                    Publish-DaemonState -StateName "Active" -Detail ("Enforcing " + $cfg.Profile + " [Load " + $cfg.PollIntervalMs + "ms]") -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $true -Pace "Load" -ActivePollMs $cfg.PollIntervalMs
                 }
+                Flush-DaemonStats -Tracker $statsTracker -CurrentState $state -CurrentDetail "Post-Resume"
             } catch {
                 Write-Log ("Post-resume diagnostic failed: " + $_.Exception.Message) "ERROR"
                 $state = "Standby"
                 $bridge.Dispose()
                 $lastStandbyEc04 = -2
+                $shCount = if ($null -ne $eventShield) { $eventShield.PauseEventCount } else { 0 }
+                Publish-DaemonState -StateName "Standby" -Detail "Post-Resume Recovery" -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $false -Pace "Standby" -ActivePollMs $cfg.StandbyIntervalMs
+                Flush-DaemonStats -Tracker $statsTracker -CurrentState "Standby" -CurrentDetail "Post-Resume Recovery"
                 Start-Sleep -Milliseconds 1500
             }
             $lastWallUtc = [DateTime]::UtcNow
@@ -2678,23 +2892,21 @@ try {
                             }
                         }
                         if (-not $cfg.PhaseLockEnabled) {
-                            $phaseQuietMs = 0
-                            $phaseSynced = $false
+                            . $resetPhaseStateFull
                         }
                         if ($oldMode -eq "Smart" -and $cfg.Mode -eq "AlwaysOn" -and $state -eq "EcoStandby") {
                             $state = "Active"
                             $lastHighLoadMonoMs = $monoSw.ElapsedMilliseconds
-                            $lastReapplyMonoMs = -1L
-                            $phaseSynced = $false
-                            $pollsSinceReapply = 0
-                            $didPhaseQuietSleep = $false
+                            . $resetPhaseState
                             $logNextEnforce = $true
                         }
                         $newTargetDesc = Format-ApproxWatts -WordVal $cfg.TargetWord
-                        Write-Log ("CONFIG RELOADED: Profile={0}, Target=0x{1:X4} ({2}), Mode={3}, PhaseLock={4}, EventShield={5}, Cooldown={6}s, ActivePoll={7}ms" -f $cfg.Profile, $cfg.TargetWord, $newTargetDesc, $cfg.Mode, $cfg.PhaseLockEnabled, $cfg.EventShieldEnabled, $cfg.IdleCooldownSec, $cfg.PollIntervalMs)
+                        Write-Log ("CONFIG RELOADED: Profile={0}, Target=0x{1:X4} ({2}), Mode={3}, PhaseLock={4}, EventShield={5}, Cooldown={6}s, LoadPoll={7}ms, IdlePoll={8}ms" -f $cfg.Profile, $cfg.TargetWord, $newTargetDesc, $cfg.Mode, $cfg.PhaseLockEnabled, $cfg.EventShieldEnabled, $cfg.IdleCooldownSec, $cfg.PollIntervalMs, $cfg.IdlePollIntervalMs)
                         $shCount = if ($null -ne $eventShield) { $eventShield.PauseEventCount } else { 0 }
-                        $pubDetail = if ($state -eq "Active") { "Enforcing " + $cfg.Profile } elseif ($state -eq "EcoStandby") { "Idle / Light Load (0 EC calls)" } else { "Standby" }
-                        Publish-DaemonState -StateName $state -Detail $pubDetail -PhaseQuietMs $phaseQuietMs -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $bridge.IsOpen
+                        $pubDetail = if ($state -eq "Active") { "Enforcing " + $cfg.Profile + " [" + $paceTag + " " + $curActivePollMs + "ms]" } elseif ($state -eq "EcoStandby") { "Idle / Light Load (0 EC calls)" } else { "Standby" }
+                        $pubPace = if ($state -eq "Active") { $paceTag } elseif ($state -eq "Standby") { "Standby" } else { "" }
+                        $pubPoll = if ($state -eq "Active") { $curActivePollMs } else { $cfg.StandbyIntervalMs }
+                        Publish-DaemonState -StateName $state -Detail $pubDetail -PhaseQuietMs $phaseQuietMs -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $bridge.IsOpen -Pace $pubPace -ActivePollMs $pubPoll
                     } catch {
                         Write-Log ("Config reload rejected (keeping previous config): " + $_.Exception.Message) "WARN"
                     }
@@ -2705,15 +2917,16 @@ try {
         $acLine = [SmbusIinEcBridgeV7]::GetAcLineStatus()
 
         if ($acLine -ne 1) {
-            if ($state -ne "Standby") {
-                Write-Log ("AC unplugged (ACLine={0}). Entering STANDBY (PawnIO closed, zero EC/SMBus traffic)." -f $acLine)
+            if ($state -ne "Standby" -or $bridge.IsOpen -or $lastStandbyEc04 -ne -2) {
+                $unplugMsg = if ($state -ne "Standby") { "AC unplugged (ACLine={0}). Entering STANDBY (PawnIO closed, zero EC/SMBus traffic)." } else { "USB-C PD / non-barrel AC unplugged (ACLine={0}). Closing PawnIO -> On Battery." }
+                Write-Log ($unplugMsg -f $acLine)
                 $state = "Standby"
                 $bridge.Dispose()
                 $consecutiveErrors = 0
-                $lastReapplyMonoMs = -1L
-                $phaseSynced = $false
+                . $resetPhaseState
                 $shCount = if ($null -ne $eventShield) { $eventShield.PauseEventCount } else { 0 }
-                Publish-DaemonState -StateName "Standby" -Detail "On Battery (PawnIO CLOSED)" -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $false
+                Publish-DaemonState -StateName "Standby" -Detail "On Battery (PawnIO CLOSED)" -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $false -Pace "Standby" -ActivePollMs $cfg.StandbyIntervalMs
+                Flush-DaemonStats -Tracker $statsTracker -CurrentState "Standby" -CurrentDetail "On Battery"
             }
             $lastStandbyEc04 = -2
             $sbTele = $telemetry.Sample()
@@ -2731,6 +2944,13 @@ try {
 
             $instantWake   = Test-SmartDemandInstantWake   -Sample $tele -Config $cfg -PrevEffectiveDc $prevEffectiveDc
             $sustainedWake = Test-SmartDemandSustainedWake -Sample $tele -Config $cfg
+            if ($tele.RemainingCapacityMwh -gt 0) {
+                if ($ecoPeakRemMwh -eq 0 -or $tele.RemainingCapacityMwh -gt $ecoPeakRemMwh) {
+                    $ecoPeakRemMwh = [uint32]$tele.RemainingCapacityMwh
+                } elseif (($tele.RemainingCapacityMwh + 40) -lt $ecoPeakRemMwh) {
+                    $instantWake = $true
+                }
+            }
             $prevEffectiveDc = $curEffDc
             if ($sustainedWake) { $smartWakeStreak++ } else { $smartWakeStreak = 0 }
 
@@ -2766,14 +2986,11 @@ try {
                     $lastHighLoadMonoMs = $monoSw.ElapsedMilliseconds
                     $activeTickCount = 0
                     $consecutiveErrors = 0
-                    $lastReapplyMonoMs = -1L
-                    $phaseSynced = $false
-                    $pollsSinceReapply = 0
-                    $didPhaseQuietSleep = $false
+                    . $resetPhaseState
                     $logNextEnforce = $true
                     $shCount = if ($null -ne $eventShield) { $eventShield.PauseEventCount } else { 0 }
                     Write-Log ("SMART WAKE #{0}: EstDC={1:F1}W (APU={2:F1}W, dGPU={3:F1}W, CPU={4:F0}%, Batt={5:+0.00;-0.00;0.00}W) -> Activating {6} (0x{7:X4})." -f $smartWakeCount, $curEffDc, $tele.SocWatts, $tele.DgpuWatts, $tele.CpuPercent, $tele.BatteryRateWatts, $cfg.Profile, $cfg.TargetWord)
-                    Publish-DaemonState -StateName "Active" -Detail ("Enforcing " + $cfg.Profile) -PhaseQuietMs $phaseQuietMs -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $true
+                    Publish-DaemonState -StateName "Active" -Detail ("Enforcing " + $cfg.Profile + " [Load " + $cfg.PollIntervalMs + "ms]") -PhaseQuietMs $phaseQuietMs -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $true -Pace "Load" -ActivePollMs $cfg.PollIntervalMs
                     # Fall through directly into Active enforcement on THIS iteration (no extra sleep!)
                 } catch [EcBusyForOsException] {
                     $recoveredGlitchCount++
@@ -2884,12 +3101,7 @@ try {
                     }
                     $consecutiveErrors = 0
                     $activeTickCount = 0
-                    $resetIntervals.Clear()
-                    $lastReapplyMonoMs = -1L
-                    $phaseQuietMs = 0
-                    $phaseSynced = $false
-                    $pollsSinceReapply = 0
-                    $didPhaseQuietSleep = $false
+                    . $resetPhaseStateFull
                     $logNextEnforce = $true
                     $lastStatusLogMs = $monoSw.ElapsedMilliseconds
 
@@ -2905,7 +3117,7 @@ try {
                         Write-Log ("Barrel AC active (ACLine=1, EC[0x04]=0x06, IIN_HOST=0x{0:X4}). Resuming ACTIVE enforcement -> 0x{1:X4}." -f $plugDiag.Iin, $cfg.TargetWord)
                         $state = "Active"
                         $lastHighLoadMonoMs = $monoSw.ElapsedMilliseconds
-                        Publish-DaemonState -StateName "Active" -Detail ("Enforcing " + $cfg.Profile) -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $true
+                        Publish-DaemonState -StateName "Active" -Detail ("Enforcing " + $cfg.Profile + " [Load " + $cfg.PollIntervalMs + "ms]") -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $true -Pace "Load" -ActivePollMs $cfg.PollIntervalMs
                     }
                 } else {
                     Start-Sleep -Milliseconds $cfg.StandbyIntervalMs
@@ -2936,9 +3148,24 @@ try {
                 Open-PawnIoWithRetry -MaxAttempts 3 -DelayMs 500
             }
 
-            # Sample native zero-EC telemetry to track fast near-on-demand cooldown in Smart mode
+            # Sample native zero-EC telemetry to drive Dual-Pace AlwaysOn, Thermal Guard, and Smart cooldown
             $activeTele = $telemetry.Sample()
-            Record-StatsSample -Tracker $statsTracker -Sample $activeTele -StateName "Active" -StateDetail ("Enforcing " + $cfg.Profile) -NowMonoMs $monoSw.ElapsedMilliseconds
+            $curActiveEffDc = Get-EffectiveDcWatts -Sample $activeTele
+            $hotEcNow = Test-ThermalAggressiveZone -Sample $activeTele
+            $veryHotEcNow = Test-ThermalVeryHotZone -Sample $activeTele
+            $wantsLoadPace = ($cfg.Mode -ne "AlwaysOn") -or (-not $phaseSynced) -or (Test-ActiveLoadPace -Sample $activeTele -PrevEffectiveDc $prevActiveEffDc)
+            $prevActiveEffDc = $curActiveEffDc
+            if ($wantsLoadPace) {
+                $lastLoadPaceMonoMs = $monoSw.ElapsedMilliseconds
+            }
+            $isLoadPace = $wantsLoadPace -or (($monoSw.ElapsedMilliseconds - $lastLoadPaceMonoMs) -lt 10000)
+            $paceInfo = Get-ActivePaceInfo -IsLoadPace $isLoadPace -HotEc $hotEcNow -Config $cfg
+            $paceTag = $paceInfo.Tag
+            $curActivePollMs = $paceInfo.PollMs
+            $activeDetail = $paceInfo.Detail
+            $curTargetQuietMs = Get-ActiveQuietTargetMs -PhaseSynced $phaseSynced -LoadQuietMs $phaseQuietMs -IdleQuietMs $idlePhaseQuietMs -IsLoadPace $isLoadPace -HotEc $hotEcNow -VeryHotEc $veryHotEcNow
+
+            Record-StatsSample -Tracker $statsTracker -Sample $activeTele -StateName "Active" -StateDetail $activeDetail -NowMonoMs $monoSw.ElapsedMilliseconds
             $effCoolMs = Get-EffectiveCooldownMs -Sample $activeTele -Config $cfg
             if (Test-SmartDemandHold -Sample $activeTele -Config $cfg) {
                 $lastHighLoadMonoMs = $monoSw.ElapsedMilliseconds
@@ -2947,10 +3174,7 @@ try {
                 Write-Log ("ECO COOLDOWN: Load stayed low for {0}s (APU={1:F1}W, dGPU={2:F1}W, Batt={3:+0.00;-0.00;0.00}W). Closing PawnIO -> ECO STANDBY (0 EC traffic)." -f ([int]($effCoolMs / 1000)), $activeTele.SocWatts, $activeTele.DgpuWatts, $activeTele.BatteryRateWatts)
                 $state = "EcoStandby"
                 $bridge.Dispose()
-                $lastReapplyMonoMs = -1L
-                $phaseSynced = $false
-                $pollsSinceReapply = 0
-                $didPhaseQuietSleep = $false
+                . $resetPhaseState
                 $smartWakeStreak = 0
                 $smartNoSensorStreak = 0
                 $prevEffectiveDc = -1.0
@@ -3077,16 +3301,19 @@ try {
                 $state = "Standby"
                 $bridge.Dispose()
                 $lastStandbyEc04 = -2
+                . $resetPhaseState
                 $shCount = if ($null -ne $eventShield) { $eventShield.PauseEventCount } else { 0 }
-                Publish-DaemonState -StateName "Standby" -Detail "On Battery (PawnIO CLOSED)" -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $false
+                Publish-DaemonState -StateName "Standby" -Detail "On Battery (PawnIO CLOSED)" -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $false -Pace "Standby" -ActivePollMs $cfg.StandbyIntervalMs
+                Flush-DaemonStats -Tracker $statsTracker -CurrentState "Standby" -CurrentDetail "On Battery"
                 Start-Sleep -Milliseconds $cfg.StandbyIntervalMs
                 continue
             } elseif ($tickResult.Action -eq "NonBarrel") {
                 Write-Log ("EC[0x04] changed to 0x{0:X2} (expected 0x06 stock 135W barrel profile). Entering STANDBY." -f $tickResult.Ec04) "WARN"
                 $state = "Standby"
                 $lastStandbyEc04 = $tickResult.Ec04
+                . $resetPhaseState
                 $shCount = if ($null -ne $eventShield) { $eventShield.PauseEventCount } else { 0 }
-                Publish-DaemonState -StateName "Standby" -Detail ("Non-Barrel AC (EC04=0x{0:X2})" -f $tickResult.Ec04) -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $true
+                Publish-DaemonState -StateName "Standby" -Detail ("Non-Barrel AC (EC04=0x{0:X2})" -f $tickResult.Ec04) -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $true -Pace "Standby" -ActivePollMs $cfg.StandbyIntervalMs
                 Start-Sleep -Milliseconds $cfg.StandbyIntervalMs
                 continue
             } elseif ($tickResult.Action -eq "InsaneRead" -or $tickResult.Action -eq "GlitchRead") {
@@ -3095,8 +3322,9 @@ try {
                 Write-Log ("Unexpected IIN_HOST 0x{0:X4} ({1}) persisted across {2} reads (ACLine={3}, EC[0x04]={4}). Switching to STANDBY for re-verification." -f $tickResult.Cur, $tickResult.Action, $MaxReadRetries, $curAc, $ec04Text) "WARN"
                 $state = "Standby"
                 $lastStandbyEc04 = -2
+                . $resetPhaseState
                 $shCount = if ($null -ne $eventShield) { $eventShield.PauseEventCount } else { 0 }
-                Publish-DaemonState -StateName "Standby" -Detail "Re-verifying Hardware" -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $true
+                Publish-DaemonState -StateName "Standby" -Detail "Re-verifying Hardware" -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $true -Pace "Standby" -ActivePollMs $cfg.StandbyIntervalMs
                 Start-Sleep -Milliseconds 1000
                 continue
             } elseif ($tickResult.Action -eq "Reapplied") {
@@ -3113,7 +3341,9 @@ try {
                 #    EC clock edge and can immediately use our learned $phaseQuietMs.
                 if (-not $cfg.PhaseLockEnabled) {
                     $phaseQuietMs = 0
+                    $idlePhaseQuietMs = 0
                     $phaseSynced = $false
+                    $consecutiveEarlyResets = 0
                 } elseif (-not $phaseSynced) {
                     if ($pollsSinceReapply -gt 0) {
                         $phaseSynced = $true
@@ -3123,14 +3353,30 @@ try {
                     }
                 } elseif ($lastReapplyMonoMs -ge 0) {
                     $deltaMs = [int]($reapplyNowMs - $lastReapplyMonoMs)
-                    if ($didPhaseQuietSleep -and $pollsSinceReapply -eq 0) {
-                        # Early EC reset occurred during quiet sleep -> shrink conservatively & record into 30-cycle window!
-                        $phaseQuietMs = [Math]::Max(0, $phaseQuietMs - 900)
-                        $resetIntervals.Add([Math]::Max(1500, $phaseQuietMs + 1100))
-                        while ($resetIntervals.Count -gt 30) { $resetIntervals.RemoveAt(0) }
+                    if ($didPhaseQuietSleep -and $pollsSinceReapply -eq 0 -and (-not $quietAbortedForDrain)) {
+                        # Early EC reset occurred during quiet sleep (e.g. EC accelerated under high temps!)
+                        $consecutiveEarlyResets++
+                        $baseSleep = if ($lastQuietElapsedMs -gt 0) { [Math]::Min($phaseQuietMs, $lastQuietElapsedMs) } else { $phaseQuietMs }
+                        if ($consecutiveEarlyResets -ge 2) {
+                            $phaseQuietMs = 0
+                            $idlePhaseQuietMs = 0
+                            $resetIntervals.Clear()
+                            $consecutiveEarlyResets = 0
+                            Write-Log "EARLY EC RESET (2x consecutive): Resetting PhaseQuiet to 0ms to re-calibrate faster EC cadence cleanly." "WARN"
+                        } else {
+                            $phaseQuietMs = [Math]::Max(0, [int]([Math]::Floor($baseSleep * 0.5)) - 400)
+                            $idlePhaseQuietMs = $phaseQuietMs
+                            $resetIntervals.Add([Math]::Max(1500, $phaseQuietMs + 1100))
+                            while ($resetIntervals.Count -gt 30) { $resetIntervals.RemoveAt(0) }
+                        }
                         $lastReapplyMonoMs = $reapplyNowMs
                     } elseif ($deltaMs -ge 1500 -and $deltaMs -le 15000) {
-                        $resetIntervals.Add($deltaMs)
+                        if (-not $quietAbortedForDrain) {
+                            $consecutiveEarlyResets = 0
+                        }
+                        # Subtract Idle-pace poll uncertainty so idle polling never overestimates EC reset period
+                        $calDelta = if ($lastPollUsedIdlePace) { [Math]::Max(1500, $deltaMs - [Math]::Max(0, $cfg.IdlePollIntervalMs - 50)) } else { $deltaMs }
+                        $resetIntervals.Add($calDelta)
                         # Remember recent minimum over 30 cycles (~2.5 min) so occasional early EC resets stay protected
                         while ($resetIntervals.Count -gt 30) { $resetIntervals.RemoveAt(0) }
                         if ($resetIntervals.Count -ge 2) {
@@ -3141,7 +3387,11 @@ try {
                             $calcQuiet = $minObs - 1100
                             if ($calcQuiet -lt 1000) { $calcQuiet = 0 }
                             elseif ($calcQuiet -gt 3800) { $calcQuiet = 3800 }
+                            $calcIdle = $minObs - 750
+                            if ($calcIdle -lt 1000) { $calcIdle = 0 }
+                            elseif ($calcIdle -gt 4200) { $calcIdle = 4200 }
                             $phaseQuietMs = $calcQuiet
+                            $idlePhaseQuietMs = [Math]::Max($calcQuiet, $calcIdle)
                         }
                         $lastReapplyMonoMs = $reapplyNowMs
                     } else {
@@ -3152,22 +3402,33 @@ try {
                 }
                 $pollsSinceReapply = 0
                 $didPhaseQuietSleep = $false
+                $quietAbortedForDrain = $false
+                $lastQuietElapsedMs = 0
+                $lastPollUsedIdlePace = $false
+
+                # Recompute effective quiet window after calibration update
+                $targetQuietMs = Get-ActiveQuietTargetMs -PhaseSynced $phaseSynced -LoadQuietMs $phaseQuietMs -IdleQuietMs $idlePhaseQuietMs -IsLoadPace $isLoadPace -HotEc $hotEcNow -VeryHotEc $veryHotEcNow
 
                 if ($logNextEnforce) {
                     $enforcedDesc = Format-ApproxWatts -WordVal $cfg.TargetWord
                     $syncTag = if ($phaseSynced) { "synced" } else { "syncing" }
-                    Write-Log ("Enforced IIN_HOST: 0x{0:X4} -> 0x{1:X4} ({2}) [verified try #{3}, reapply #{4}, phaseQuiet={5}ms, {6}]" -f $tickResult.Prev, $cfg.TargetWord, $enforcedDesc, $tickResult.VerifyTries, $reapplyCount, $phaseQuietMs, $syncTag)
+                    Write-Log ("Enforced IIN_HOST: 0x{0:X4} -> 0x{1:X4} ({2}) [verified try #{3}, reapply #{4}, pace={5}({6}ms), phaseQuiet={7}ms, {8}]" -f $tickResult.Prev, $cfg.TargetWord, $enforcedDesc, $tickResult.VerifyTries, $reapplyCount, $paceTag, $curActivePollMs, $targetQuietMs, $syncTag)
                     $logNextEnforce = $false
                 }
                 $shCount = if ($null -ne $eventShield) { $eventShield.PauseEventCount } else { 0 }
-                Publish-DaemonState -StateName "Active" -Detail ("Enforcing " + $cfg.Profile) -PhaseQuietMs $(if ($phaseSynced) { $phaseQuietMs } else { 0 }) -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $true
+                $lastPublishedPaceTag = $paceTag
+                Publish-DaemonState -StateName "Active" -Detail $activeDetail -PhaseQuietMs $targetQuietMs -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $true -Pace $paceTag -ActivePollMs $curActivePollMs
 
                 # Phase-Locked silent sleep (ZERO EC / PawnIO calls!) ONLY once synced to a true EC clock edge
-                if ($phaseSynced -and $cfg.PhaseLockEnabled -and $phaseQuietMs -ge 1000) {
+                if ($phaseSynced -and $cfg.PhaseLockEnabled -and $targetQuietMs -ge 1000) {
                     $didPhaseQuietSleep = $true
+                    $quietStartMs = $monoSw.ElapsedMilliseconds
                     $quietStartRemMwh = [uint32]$activeTele.RemainingCapacityMwh
-                    $quietEndMs = $monoSw.ElapsedMilliseconds + $phaseQuietMs
+                    $quietEndMs = $quietStartMs + $targetQuietMs
                     while ($monoSw.ElapsedMilliseconds -lt $quietEndMs) {
+                        $rem = [int]($quietEndMs - $monoSw.ElapsedMilliseconds)
+                        if ($rem -le 0) { break }
+                        Start-Sleep -Milliseconds ([Math]::Min(150, $rem))
                         if (Test-StopRequested) { break }
                         if ([SmbusIinEcBridgeV7]::GetAcLineStatus() -ne 1) { break }
                         if ($cfg.EventShieldEnabled -and ($null -ne $eventShield)) {
@@ -3179,13 +3440,34 @@ try {
                             }
                         }
                         $qTele = $telemetry.Sample()
-                        Record-StatsSample -Tracker $statsTracker -Sample $qTele -StateName "Active" -StateDetail ("Enforcing " + $cfg.Profile) -NowMonoMs $monoSw.ElapsedMilliseconds
-                        $remDropped = ($quietStartRemMwh -gt 0 -and $qTele.RemainingCapacityMwh -gt 0 -and ($qTele.RemainingCapacityMwh + 50) -lt $quietStartRemMwh)
+                        $qHotNow = Test-ThermalAggressiveZone -Sample $qTele
+                        $qVeryHotNow = Test-ThermalVeryHotZone -Sample $qTele
+                        $qEffDc = Get-EffectiveDcWatts -Sample $qTele
+                        $qWantsLoad = ($cfg.Mode -ne "AlwaysOn") -or (Test-ActiveLoadPace -Sample $qTele -PrevEffectiveDc $prevActiveEffDc)
+                        if ((-not $isLoadPace) -and $qWantsLoad) {
+                            $isLoadPace = $true
+                            $lastLoadPaceMonoMs = $monoSw.ElapsedMilliseconds
+                            $quietEndMs = [Math]::Min($quietEndMs, $quietStartMs + $phaseQuietMs)
+                        } elseif ($qWantsLoad) {
+                            $lastLoadPaceMonoMs = $monoSw.ElapsedMilliseconds
+                        }
+                        if ($qVeryHotNow) {
+                            $quietEndMs = [Math]::Min($quietEndMs, $quietStartMs + [Math]::Min($phaseQuietMs, 1200))
+                        } elseif ($qHotNow) {
+                            $quietEndMs = [Math]::Min($quietEndMs, $quietStartMs + [Math]::Min($phaseQuietMs, 2000))
+                        }
+                        $qPaceInfo = Get-ActivePaceInfo -IsLoadPace $isLoadPace -HotEc $qHotNow -Config $cfg
+                        $prevActiveEffDc = $qEffDc
+                        Record-StatsSample -Tracker $statsTracker -Sample $qTele -StateName "Active" -StateDetail $qPaceInfo.Detail -NowMonoMs $monoSw.ElapsedMilliseconds
+                        $remDropped = ($quietStartRemMwh -gt 0 -and $qTele.RemainingCapacityMwh -gt 0 -and ($qTele.RemainingCapacityMwh + 40) -lt $quietStartRemMwh)
                         if ($qTele.BatteryDischarging -or ($qTele.DischargeWatts -ge 0.15) -or $remDropped) {
-                            # Safety net: real battery drain (rate OR mWh capacity drop) -> abort sleep & remember shorter window!
-                            $phaseQuietMs = [Math]::Max(0, $phaseQuietMs - 1000)
+                            # Safety net: real battery drain (rate OR >=40 mWh drop) -> abort sleep & remember shorter window!
+                            $phaseQuietMs = [Math]::Max(0, $phaseQuietMs - 1400)
+                            $idlePhaseQuietMs = $phaseQuietMs
                             $resetIntervals.Add([Math]::Max(1500, $phaseQuietMs + 1100))
                             while ($resetIntervals.Count -gt 30) { $resetIntervals.RemoveAt(0) }
+                            $quietAbortedForDrain = $true
+                            $didPhaseQuietSleep = $false
                             break
                         }
                         $qCoolMs = Get-EffectiveCooldownMs -Sample $qTele -Config $cfg
@@ -3194,15 +3476,18 @@ try {
                         } elseif ($cfg.Mode -eq "Smart" -and (($monoSw.ElapsedMilliseconds - $lastHighLoadMonoMs) -ge $qCoolMs)) {
                             break
                         }
-                        $rem = [int]($quietEndMs - $monoSw.ElapsedMilliseconds)
-                        if ($rem -le 0) { break }
-                        Start-Sleep -Milliseconds ([Math]::Min(200, $rem))
                     }
+                    $lastQuietElapsedMs = [int]($monoSw.ElapsedMilliseconds - $quietStartMs)
                     continue
                 }
             } elseif ($tickResult.Action -eq "Held") {
                 $lastKnownIin = [uint16]$tickResult.Cur
                 $pollsSinceReapply++
+                if ($paceTag -ne $lastPublishedPaceTag) {
+                    $lastPublishedPaceTag = $paceTag
+                    $shCount = if ($null -ne $eventShield) { $eventShield.PauseEventCount } else { 0 }
+                    Publish-DaemonState -StateName "Active" -Detail $activeDetail -PhaseQuietMs $curTargetQuietMs -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $true -Pace $paceTag -ActivePollMs $curActivePollMs
+                }
             }
 
             if (($monoSw.ElapsedMilliseconds - $lastStatusLogMs) -ge ($StatusIntervalSec * 1000)) {
@@ -3210,10 +3495,44 @@ try {
                 $liveDesc = Format-ApproxWatts -WordVal $lastKnownIin
                 $stTele   = $telemetry.Sample()
                 $shCount  = if ($null -ne $eventShield) { $eventShield.PauseEventCount } else { 0 }
-                Write-Log ("STATUS: State=Active, Mode={0}, Profile={1}, IIN_HOST=0x{2:X4} ({3}), PhaseQuiet={4}ms, APU={5:F1}W, dGPU={6:F1}W, Batt={7:+0.00;-0.00;0.00}W, EstDC={8:F1}W, Reapplies={9}, SmartWakes={10}, ShieldPauses={11}, RecoveredGlitches={12}" -f $cfg.Mode, $cfg.Profile, $lastKnownIin, $liveDesc, $phaseQuietMs, $stTele.SocWatts, $stTele.DgpuWatts, $stTele.BatteryRateWatts, $stTele.EstimatedDcWatts, $reapplyCount, $smartWakeCount, $shCount, $recoveredGlitchCount)
+                Write-Log ("STATUS: State=Active, Mode={0}, Pace={1}({2}ms), Profile={3}, IIN_HOST=0x{4:X4} ({5}), PhaseQuiet={6}ms, APU={7:F1}W, dGPU={8:F1}W, Batt={9:+0.00;-0.00;0.00}W, EstDC={10:F1}W, Reapplies={11}, SmartWakes={12}, ShieldPauses={13}, RecoveredGlitches={14}" -f $cfg.Mode, $paceTag, $curActivePollMs, $cfg.Profile, $lastKnownIin, $liveDesc, $curTargetQuietMs, $stTele.SocWatts, $stTele.DgpuWatts, $stTele.BatteryRateWatts, $stTele.EstimatedDcWatts, $reapplyCount, $smartWakeCount, $shCount, $recoveredGlitchCount)
             }
 
-            Start-Sleep -Milliseconds $cfg.PollIntervalMs
+            if ($isLoadPace -or ($cfg.Mode -ne "AlwaysOn") -or ($cfg.IdlePollIntervalMs -le $cfg.PollIntervalMs)) {
+                $lastPollUsedIdlePace = $false
+                Start-Sleep -Milliseconds $cfg.PollIntervalMs
+            } else {
+                # Interruptible Idle Pace wait (500 ms total, zero-EC telemetry check every <=100 ms):
+                # Any 3D launch, load spike, thermal jump, discharge, or >=40 mWh drop wakes immediately!
+                $lastPollUsedIdlePace = $true
+                $waitEndMs = $monoSw.ElapsedMilliseconds + $cfg.IdlePollIntervalMs
+                $idleStartRemMwh = [uint32]$activeTele.RemainingCapacityMwh
+                while ($monoSw.ElapsedMilliseconds -lt $waitEndMs) {
+                    $remWait = [int]($waitEndMs - $monoSw.ElapsedMilliseconds)
+                    if ($remWait -le 0) { break }
+                    Start-Sleep -Milliseconds ([Math]::Min(100, $remWait))
+                    if (Test-StopRequested) { break }
+                    if ([SmbusIinEcBridgeV7]::GetAcLineStatus() -ne 1) { break }
+                    if ($cfg.EventShieldEnabled -and ($null -ne $eventShield)) {
+                        $eventShield.PollTransitions()
+                        $wReason = ""; $wRem = 0
+                        if ($eventShield.IsPaused([ref]$wReason, [ref]$wRem)) { break }
+                    }
+                    $wTele = $telemetry.Sample()
+                    $wHotNow = Test-ThermalAggressiveZone -Sample $wTele
+                    $wEscalate = Test-ActiveLoadPace -Sample $wTele -PrevEffectiveDc $prevActiveEffDc
+                    $wRemDrop = ($idleStartRemMwh -gt 0 -and $wTele.RemainingCapacityMwh -gt 0 -and ($wTele.RemainingCapacityMwh + 40) -lt $idleStartRemMwh)
+                    $prevActiveEffDc = Get-EffectiveDcWatts -Sample $wTele
+                    $wPaceInfo = Get-ActivePaceInfo -IsLoadPace ($wEscalate -or $wRemDrop) -HotEc $wHotNow -Config $cfg
+                    Record-StatsSample -Tracker $statsTracker -Sample $wTele -StateName "Active" -StateDetail $wPaceInfo.Detail -NowMonoMs $monoSw.ElapsedMilliseconds
+                    if ($wEscalate -or $wRemDrop) {
+                        $lastLoadPaceMonoMs = $monoSw.ElapsedMilliseconds
+                        $isLoadPace = $true
+                        $lastPollUsedIdlePace = $false
+                        break
+                    }
+                }
+            }
         } catch [EcBusyForOsException] {
             $recoveredGlitchCount++
             Start-Sleep -Milliseconds 250
@@ -3233,8 +3552,10 @@ try {
                 $bridge.Dispose()
                 $lastStandbyEc04 = -2
                 $consecutiveErrors = 0
+                . $resetPhaseState
                 $shCount = if ($null -ne $eventShield) { $eventShield.PauseEventCount } else { 0 }
-                Publish-DaemonState -StateName "Standby" -Detail "Error Recovery Standby" -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $false
+                Publish-DaemonState -StateName "Standby" -Detail "Error Recovery Standby" -Reapplies $reapplyCount -SmartWakes $smartWakeCount -ShieldPauses $shCount -PawnIoOpen $false -Pace "Standby" -ActivePollMs $cfg.StandbyIntervalMs
+                Flush-DaemonStats -Tracker $statsTracker -CurrentState "Standby" -CurrentDetail "Error Recovery Standby"
                 Start-Sleep -Milliseconds 2000
                 continue
             }
