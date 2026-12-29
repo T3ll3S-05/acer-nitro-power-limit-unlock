@@ -1,5 +1,5 @@
 # smbus_iin_ctl.ps1
-# Version: 0.4.5-fork (based on upstream v0.3.0)
+# Version: 0.4.6-fork (based on upstream v0.3.0)
 # Master management CLI for SmbusIinFix (%ProgramData%\SmbusIinFix)
 #
 # Actions:
@@ -19,15 +19,19 @@
 #   Log              - Alias for Stats (shows stats + recent 1-minute CSV history)
 #   History          - Alias for Stats -Tail 15 (shows stats + recent 1-minute CSV history)
 #   ResetStats       - Zero cumulative session stats on the running daemon without restarting it (Admin)
+#   ExportReport     - Export a sanitized diagnostic report (system, config, stats, ACPI events, recent log/CSV; no Admin)
+#   Report           - Alias for ExportReport
 #   Recommend        - Show detected laptop specs, safe wattage profiles, and adapter requirements (read-only)
 #   Status           - Show daemon, task, active profile/mode, model guidance, and live hardware telemetry
 #   Diagnostic       - Run read-only variant & hardware check without modifying anything
 #   CheckUpstream    - Read-only check if upstream Faxcon/acer-nitro-power-limit-unlock has a newer release (never overwrites fork)
 #   CheckUpdate      - Alias for CheckUpstream (read-only notice; never auto-overwrites fork)
 
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidAssignmentToAutomaticVariable', '', Justification = 'Public CLI parameter -Profile preserved for backward compatibility with upstream v0.3.0.')]
+[CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet("Install", "Uninstall", "Start", "Stop", "Restart", "DisableAutoStart", "EnableAutoStart", "SetProfile", "SetMode", "Power", "Watts", "Monitor", "Stats", "Log", "History", "ResetStats", "Recommend", "Status", "Diagnostic", "CheckUpstream", "CheckUpdate")]
+    [ValidateSet("Install", "Uninstall", "Start", "Stop", "Restart", "DisableAutoStart", "EnableAutoStart", "SetProfile", "SetMode", "Power", "Watts", "Monitor", "Stats", "Log", "History", "ResetStats", "ExportReport", "Report", "Recommend", "Status", "Diagnostic", "CheckUpstream", "CheckUpdate")]
     [string]$Action,
 
     [ValidateSet("150W", "160W", "170W", "180W")]
@@ -54,6 +58,8 @@ param(
     [ValidateRange(0, 200)]
     [int]$Tail = 0,
 
+    [string]$ReportPath = "",
+
     [switch]$ResetStats,
     [switch]$Force,
     [switch]$Interactive,
@@ -61,7 +67,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$ScriptVersion         = "0.4.5-fork"
+$ScriptVersion         = "0.4.6-fork"
 $UpstreamBaseVersion   = "0.3.0"
 $UpstreamRepo          = "Faxcon/acer-nitro-power-limit-unlock"
 
@@ -94,7 +100,7 @@ function Test-IsAdministrator {
     return $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-$needsAdmin = ($Action -notin @("Recommend", "Power", "Watts", "Monitor", "Stats", "Log", "History", "CheckUpstream", "CheckUpdate")) -or $ResetStats.IsPresent
+$needsAdmin = ($Action -notin @("Recommend", "Power", "Watts", "Monitor", "Stats", "Log", "History", "ExportReport", "Report", "CheckUpstream", "CheckUpdate")) -or $ResetStats.IsPresent
 if ($needsAdmin -and (-not (Test-IsAdministrator))) {
     throw "Please run this command in an elevated PowerShell (Run as Administrator)."
 }
@@ -458,6 +464,7 @@ public struct CtlPowerSample {
     public bool DgpuAwake;
     public double CpuTempC;
     public bool HasCpuTemp;
+    public string CpuTempSource;
     public double CpuPercent;
     public bool AcOnline;
     public bool BatteryCharging;
@@ -510,6 +517,8 @@ public sealed class CtlPowerMonitorV2 : IDisposable {
     private static extern uint PdhCollectQueryData(IntPtr hQuery);
     [DllImport("pdh.dll")]
     private static extern uint PdhGetFormattedCounterValue(IntPtr hCounter, uint dwFormat, out uint lpdwType, out PDH_FMT_COUNTERVALUE pValue);
+    [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
+    private static extern uint PdhGetFormattedCounterArrayW(IntPtr hCounter, uint dwFormat, ref uint lpdwBufferSize, ref uint lpdwItemCount, IntPtr ItemBuffer);
     [DllImport("pdh.dll")]
     private static extern uint PdhCloseQuery(IntPtr hQuery);
 
@@ -517,6 +526,11 @@ public sealed class CtlPowerMonitorV2 : IDisposable {
     private struct PDH_FMT_COUNTERVALUE {
         [FieldOffset(0)] public uint CStatus;
         [FieldOffset(8)] public double doubleValue;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PDH_FMT_COUNTERVALUE_ITEM {
+        public IntPtr szName;
+        public PDH_FMT_COUNTERVALUE FmtValue;
     }
     private const uint PDH_FMT_DOUBLE = 0x00000200;
 
@@ -558,9 +572,12 @@ public sealed class CtlPowerMonitorV2 : IDisposable {
     private IntPtr _cntApu = IntPtr.Zero;
     private IntPtr _cntPkg = IntPtr.Zero;
     private IntPtr _cntTotal = IntPtr.Zero;
+    private IntPtr _cntTzWild = IntPtr.Zero;
     private IntPtr _cntTz01 = IntPtr.Zero;
     private IntPtr _cntTz00 = IntPtr.Zero;
     private IntPtr _cntThrm = IntPtr.Zero;
+    private IntPtr _tzArrBuf = IntPtr.Zero;
+    private uint _tzArrCap = 0;
     private IntPtr _nvmlMod = IntPtr.Zero;
     private bool _nvmlInited = false;
     private bool _nvmlUnavailable = false;
@@ -598,10 +615,11 @@ public sealed class CtlPowerMonitorV2 : IDisposable {
             if (PdhAddEnglishCounterW(_pdhQuery, @"\Energy Meter(Apu Power)\Power", IntPtr.Zero, out c) == 0) _cntApu = c;
             if (PdhAddEnglishCounterW(_pdhQuery, @"\Energy Meter(RAPL_Package0_PKG)\Power", IntPtr.Zero, out c) == 0) _cntPkg = c;
             if (PdhAddEnglishCounterW(_pdhQuery, @"\Energy Meter(_Total)\Power", IntPtr.Zero, out c) == 0) _cntTotal = c;
+            if (PdhAddEnglishCounterW(_pdhQuery, @"\Thermal Zone Information(*)\Temperature", IntPtr.Zero, out c) == 0) _cntTzWild = c;
             if (PdhAddEnglishCounterW(_pdhQuery, @"\Thermal Zone Information(\_TZ.TZ01)\Temperature", IntPtr.Zero, out c) == 0) _cntTz01 = c;
             if (PdhAddEnglishCounterW(_pdhQuery, @"\Thermal Zone Information(\_TZ.TZ00)\Temperature", IntPtr.Zero, out c) == 0) _cntTz00 = c;
             if (PdhAddEnglishCounterW(_pdhQuery, @"\Thermal Zone Information(\_TZ.THRM)\Temperature", IntPtr.Zero, out c) == 0) _cntThrm = c;
-            if (_cntApu != IntPtr.Zero || _cntPkg != IntPtr.Zero || _cntTotal != IntPtr.Zero || _cntTz01 != IntPtr.Zero || _cntTz00 != IntPtr.Zero || _cntThrm != IntPtr.Zero) {
+            if (_cntApu != IntPtr.Zero || _cntPkg != IntPtr.Zero || _cntTotal != IntPtr.Zero || _cntTzWild != IntPtr.Zero || _cntTz01 != IntPtr.Zero || _cntTz00 != IntPtr.Zero || _cntThrm != IntPtr.Zero) {
                 PdhCollectQueryData(_pdhQuery);
             }
         } catch { }
@@ -685,6 +703,38 @@ public sealed class CtlPowerMonitorV2 : IDisposable {
         return Math.Max(0.0, Math.Min(100.0, (double)(dTot - dIdle) * 100.0 / (double)dTot));
     }
 
+    private double TryReadWildThermalC(out string zoneName) {
+        zoneName = "";
+        if (_cntTzWild == IntPtr.Zero) return -1.0;
+        uint sz = _tzArrCap;
+        uint cnt = 0;
+        uint rc = PdhGetFormattedCounterArrayW(_cntTzWild, PDH_FMT_DOUBLE, ref sz, ref cnt, _tzArrBuf);
+        if (rc == 0x800007D2 && sz > 0 && sz <= 65536) {
+            if (_tzArrBuf != IntPtr.Zero) { Marshal.FreeHGlobal(_tzArrBuf); _tzArrBuf = IntPtr.Zero; _tzArrCap = 0; }
+            _tzArrBuf = Marshal.AllocHGlobal((int)sz);
+            _tzArrCap = sz;
+            rc = PdhGetFormattedCounterArrayW(_cntTzWild, PDH_FMT_DOUBLE, ref sz, ref cnt, _tzArrBuf);
+        }
+        if (rc != 0 || cnt == 0 || _tzArrBuf == IntPtr.Zero) return -1.0;
+        int itemSz = Marshal.SizeOf(typeof(PDH_FMT_COUNTERVALUE_ITEM));
+        double bestC = -1.0;
+        string bestZone = "";
+        for (int i = 0; i < (int)cnt; i++) {
+            PDH_FMT_COUNTERVALUE_ITEM it = (PDH_FMT_COUNTERVALUE_ITEM)Marshal.PtrToStructure(
+                IntPtr.Add(_tzArrBuf, i * itemSz), typeof(PDH_FMT_COUNTERVALUE_ITEM));
+            if (it.FmtValue.CStatus != 0 && it.FmtValue.CStatus != 1) continue;
+            string nm = (it.szName != IntPtr.Zero) ? Marshal.PtrToStringUni(it.szName) : "";
+            if (string.Equals(nm, "_Total", StringComparison.OrdinalIgnoreCase)) continue;
+            double c = it.FmtValue.doubleValue - 273.15;
+            if (c > 5.0 && c < 125.0 && c > bestC) {
+                bestC = c;
+                bestZone = nm ?? "";
+            }
+        }
+        zoneName = bestZone;
+        return bestC;
+    }
+
     private double TryReadThermalC(IntPtr cnt) {
         if (cnt == IntPtr.Zero) return -1.0;
         uint t; PDH_FMT_COUNTERVALUE v;
@@ -699,7 +749,7 @@ public sealed class CtlPowerMonitorV2 : IDisposable {
         CtlPowerSample s = new CtlPowerSample();
         s.ApuWatts = -1.0; s.CpuPkgWatts = -1.0; s.CpuTempC = -1.0; s.BatteryPercent = -1;
         bool hasAnyEnergy = (_cntApu != IntPtr.Zero || _cntPkg != IntPtr.Zero || _cntTotal != IntPtr.Zero);
-        bool hasAnyPdh    = hasAnyEnergy || _cntTz01 != IntPtr.Zero || _cntTz00 != IntPtr.Zero || _cntThrm != IntPtr.Zero;
+        bool hasAnyPdh    = hasAnyEnergy || _cntTzWild != IntPtr.Zero || _cntTz01 != IntPtr.Zero || _cntTz00 != IntPtr.Zero || _cntThrm != IntPtr.Zero;
         if (_pdhQuery != IntPtr.Zero && hasAnyPdh && PdhCollectQueryData(_pdhQuery) == 0) {
             uint t; PDH_FMT_COUNTERVALUE v;
             double rawApu = -1.0; double rawPkg = -1.0; double rawTot = -1.0;
@@ -720,10 +770,12 @@ public sealed class CtlPowerMonitorV2 : IDisposable {
                     if (rawTot >= 0.0) _cachedTotalW = rawTot;
                 }
             }
-            double tc = TryReadThermalC(_cntTz01);
-            if (tc < 0.0) tc = TryReadThermalC(_cntTz00);
-            if (tc < 0.0) tc = TryReadThermalC(_cntThrm);
-            if (tc > 0.0) { s.CpuTempC = tc; s.HasCpuTemp = true; }
+            string tzZone;
+            double tc = TryReadWildThermalC(out tzZone);
+            if (tc < 0.0) { tc = TryReadThermalC(_cntTz01); if (tc > 0.0) tzZone = @"\_TZ.TZ01"; }
+            if (tc < 0.0) { tc = TryReadThermalC(_cntTz00); if (tc > 0.0) tzZone = @"\_TZ.TZ00"; }
+            if (tc < 0.0) { tc = TryReadThermalC(_cntThrm); if (tc > 0.0) tzZone = @"\_TZ.THRM"; }
+            if (tc > 0.0) { s.CpuTempC = tc; s.HasCpuTemp = true; s.CpuTempSource = tzZone; }
         }
         s.HasEnergyMeter = hasAnyEnergy && _hasValidEnergyReading && (_zeroPdhStreak < 20);
         s.ApuWatts = _cachedApuW;
@@ -775,6 +827,7 @@ public sealed class CtlPowerMonitorV2 : IDisposable {
     public void Dispose() {
         ShutdownNvml();
         if (_nvmlMod != IntPtr.Zero) { FreeLibrary(_nvmlMod); _nvmlMod = IntPtr.Zero; }
+        if (_tzArrBuf != IntPtr.Zero) { Marshal.FreeHGlobal(_tzArrBuf); _tzArrBuf = IntPtr.Zero; _tzArrCap = 0; }
         if (_pdhQuery != IntPtr.Zero) { PdhCloseQuery(_pdhQuery); _pdhQuery = IntPtr.Zero; }
     }
 }
@@ -783,7 +836,7 @@ public sealed class CtlPowerMonitorV2 : IDisposable {
     }
 
     $vInfo = Get-AcerNitroVariantInfo
-    $cfgProfile = "160W"; $cfgMode = "AlwaysOn"; $targetWatts = 160; $wakeDc = 102.0; $coolSec = 5; $cfgWordHex = "0x1000"; $cfgPollMs = 150; $cfgIdlePollMs = 500
+    $cfgProfile = "160W"; $cfgMode = "AlwaysOn"; $targetWatts = 160; $wakeDc = 102.0; $cfgWordHex = "0x1000"; $cfgPollMs = 150; $cfgIdlePollMs = 500
     try {
         if (Test-Path -Path $ConfigPath -ErrorAction SilentlyContinue) {
             $c = Get-Content -Path $ConfigPath -Raw -ErrorAction Stop | ConvertFrom-Json
@@ -793,11 +846,9 @@ public sealed class CtlPowerMonitorV2 : IDisposable {
             if ($null -ne $c.PollIntervalMs)     { $cfgPollMs = [int]$c.PollIntervalMs }
             if ($null -ne $c.IdlePollIntervalMs) { $cfgIdlePollMs = [int]$c.IdlePollIntervalMs }
             if ($null -ne $c.WakeDcWatts)        { $wakeDc  = [double]$c.WakeDcWatts }
-            if ($null -ne $c.IdleCooldownSec)    { $coolSec = [int]$c.IdleCooldownSec }
             if ($cfgProfile -match '^(\d+)W$') { $targetWatts = [int]$Matches[1] }
         }
     } catch { }
-    $instantDc = [Math]::Min(122.0, $wakeDc + 10.0)
     $holdDc    = [Math]::Max(60.0,  $wakeDc - 12.0)
 
     $mon = New-Object CtlPowerMonitorV2
@@ -873,14 +924,12 @@ public sealed class CtlPowerMonitorV2 : IDisposable {
     $startBattPct     = -1
     $startBattPctAc   = -1
     $wasAcOnline      = $false
-    $startRemMwh      = [uint32]0
     $peakRemMwh       = [uint32]0
     $maxMwhDrop       = [uint32]0
     $everDrained      = $false
     $maxDrainW        = 0.0
     $maxChargeW       = 0.0
     $drainEventTicks  = 0
-    $drainTotalSec    = 0.0
     $peakDrainContext = ""
     $prevSiliconW     = -1.0
     $prevChargeW      = -1.0
@@ -927,7 +976,6 @@ public sealed class CtlPowerMonitorV2 : IDisposable {
             $cleanEstDc = $cleanMeasW + $cleanOver
 
             if ($startBattPct -lt 0 -and $s.BatteryPercent -ge 0) { $startBattPct = $s.BatteryPercent }
-            if ($startRemMwh -eq 0 -and $s.RemainingCapacityMwh -gt 0) { $startRemMwh = $s.RemainingCapacityMwh }
             if ($s.AcOnline) {
                 if (-not $wasAcOnline) {
                     # Just plugged into AC (or started on AC): baseline AC drain guard from current charge
@@ -990,7 +1038,7 @@ public sealed class CtlPowerMonitorV2 : IDisposable {
             }
 
             $effDcNow = if ($s.HasEnergyMeter) { $cleanEstDc } else { ($s.CpuPercent * 0.80) + $s.DgpuWatts + $effChargeW + 15.0 }
-            $needsBoost = ($s.BatteryDischarging -or ($s.DischargeWatts -ge 0.15) -or ($effDcNow -ge $wakeDc) -or ($s.DgpuAwake -and $s.HasNvml -and $s.DgpuWatts -ge 28.0 -and $effDcNow -ge 74.0))
+            $needsBoost = ($s.BatteryDischarging -or ($s.DischargeWatts -ge 0.15) -or ($effDcNow -ge $wakeDc) -or ($s.DgpuAwake -and $s.HasNvml -and $s.DgpuWatts -ge 28.0 -and $effDcNow -ge 74.0) -or ($s.DgpuAwake -and $s.HasNvml -and $s.DgpuWatts -ge 18.0 -and $effDcNow -ge 92.0))
 
             $engineStateShort = "UNKNOWN"
             $engineColor = "Gray"
@@ -1033,7 +1081,6 @@ public sealed class CtlPowerMonitorV2 : IDisposable {
                 if ($s.BatteryDischarging -or $s.DischargeWatts -ge 0.05) {
                     $everDrained = $true
                     $drainEventTicks++
-                    $drainTotalSec += ($IntervalMs / 1000.0)
                     if ($s.DischargeWatts -ge $maxDrainW) {
                         $maxDrainW = $s.DischargeWatts
                         $peakDrainContext = [string]::Format($inv, "@ {0:F1}W DC ({1})", $cleanEstDc, $engineStateShort)
@@ -1140,8 +1187,10 @@ public sealed class CtlPowerMonitorV2 : IDisposable {
 
             $gpuTempCols = Format-StatCols -Bucket $stGpuTemp -Curr ([double]$s.DgpuTempC) -Unit "C" -Valid ($s.HasNvml -and $s.DgpuAwake -and $s.DgpuTempC -gt 0)
             $cpuTempCols = Format-StatCols -Bucket $stCpuTemp -Curr $s.CpuTempC            -Unit "C" -Valid ($s.HasCpuTemp -and $s.CpuTempC -gt 0)
+            $cpuTzLbl = if ($s.CpuTempSource) { "(Thermal Zone $($s.CpuTempSource))" } else { "(ACPI Thermal Zone)" }
+            if ($cpuTzLbl.Length -gt 25) { $cpuTzLbl = $cpuTzLbl.Substring(0, 24) + ")" }
             Write-UiSegments @(@("  NVIDIA dGPU   ", "White"), @(("{0,-26}" -f "(NVML Core Sensor)"), "DarkGray"), @($gpuTempCols, $gpuTempColor)) $padW
-            Write-UiSegments @(@("  CPU / ACPI    ", "White"), @(("{0,-26}" -f "(Thermal Zone \_TZ.TZ01)"), "DarkGray"), @($cpuTempCols, $cpuTempColor)) $padW
+            Write-UiSegments @(@("  CPU / ACPI    ", "White"), @(("{0,-26}" -f $cpuTzLbl), "DarkGray"), @($cpuTempCols, $cpuTempColor)) $padW
             Write-UiLine "" "Gray" $padW
 
             Write-UiLine "  BATTERY & DRAIN GUARD" "Cyan" $padW
@@ -1165,7 +1214,11 @@ public sealed class CtlPowerMonitorV2 : IDisposable {
             } elseif (-not $s.AcOnline) {
                 Write-UiSegments @(@("  Ever Drained? : ", "DarkGray"), @("On Battery (OEM Standby - AC Drain Guard paused)", "DarkGray")) $padW
             } else {
-                $noDrainTxt = [string]::Format($inv, "NO (0 mWh lost on AC | 0.00W peak drain | Max Chg: +{0:F1}W)", $maxChargeW)
+                $noDrainTxt = if ($maxMwhDrop -gt 0) {
+                    [string]::Format($inv, "NO ({0} mWh jitter | 0.00W peak drain | Max Chg: +{1:F1}W)", $maxMwhDrop, $maxChargeW)
+                } else {
+                    [string]::Format($inv, "NO (0 mWh lost on AC | 0.00W peak drain | Max Chg: +{0:F1}W)", $maxChargeW)
+                }
                 Write-UiSegments @(@("  Ever Drained? : ", "DarkGray"), @($noDrainTxt, "Green")) $padW
             }
             Write-UiLine "" "Gray" $padW
@@ -1209,14 +1262,12 @@ public sealed class CtlPowerMonitorV2 : IDisposable {
                                 $startBattPct     = $s.BatteryPercent
                                 $startBattPctAc   = if ($s.AcOnline) { $s.BatteryPercent } else { -1 }
                                 $wasAcOnline      = [bool]$s.AcOnline
-                                $startRemMwh      = $s.RemainingCapacityMwh
                                 $peakRemMwh       = if ($s.AcOnline) { $s.RemainingCapacityMwh } else { [uint32]0 }
                                 $maxMwhDrop       = [uint32]0
                                 $everDrained      = $false
                                 $maxDrainW        = 0.0
                                 $maxChargeW       = 0.0
                                 $drainEventTicks  = 0
-                                $drainTotalSec    = 0.0
                                 $peakDrainContext = ""
                                 $prevSiliconW     = -1.0
                                 $prevChargeW      = -1.0
@@ -1502,6 +1553,10 @@ switch ($Action) {
         if ((Test-Path $readmeSrc) -and ($SourceDir -ne $InstallDir)) {
             Copy-Item -Path $readmeSrc -Destination (Join-Path $InstallDir "README.md") -Force
         }
+        $menuSrc = Join-Path $SourceDir "SmbusIinFix_Menu.cmd"
+        if ((Test-Path $menuSrc) -and ($SourceDir -ne $InstallDir)) {
+            Copy-Item -Path $menuSrc -Destination (Join-Path $InstallDir "SmbusIinFix_Menu.cmd") -Force
+        }
 
         $blobSrc = Join-Path $SourceDir "LpcACPIEC.bin"
         $blobDst = Join-Path $InstallDir "LpcACPIEC.bin"
@@ -1509,7 +1564,7 @@ switch ($Action) {
             Copy-Item -Path $blobSrc -Destination $blobDst -Force
         }
 
-        # Preserve custom StandbyIntervalMs / IdlePollIntervalMs settings if reinstalling; upgrade cleanly to v0.4.5 AlwaysOn Dual-Pace defaults
+        # Preserve custom settings on reinstall; preserve user Mode on v0.4.5+ configs unless -Mode was explicitly passed
         $standbyMs   = 1500
         $idlePollMs  = $IdlePollIntervalMs
         $runMode     = $Mode
@@ -1525,6 +1580,9 @@ switch ($Action) {
                 }
                 if ((-not $PSBoundParameters.ContainsKey("IdlePollIntervalMs")) -and $null -ne $oldCfg.IdlePollIntervalMs -and [int]$oldCfg.IdlePollIntervalMs -ge 150 -and [int]$oldCfg.IdlePollIntervalMs -le 1000) {
                     $idlePollMs = [int]$oldCfg.IdlePollIntervalMs
+                }
+                if ((-not $PSBoundParameters.ContainsKey("Mode")) -and $null -ne $oldCfg.IdlePollIntervalMs -and $oldCfg.Mode -in @("AlwaysOn", "Smart")) {
+                    $runMode = [string]$oldCfg.Mode
                 }
                 if ($null -ne $oldCfg.WakeDcWatts) { $wakeDc = [double]$oldCfg.WakeDcWatts }
                 if ((-not $PSBoundParameters.ContainsKey("CooldownSec")) -and ($null -ne $oldCfg.IdleCooldownSec) -and ([int]$oldCfg.IdleCooldownSec -ne 25)) {
@@ -1876,7 +1934,7 @@ switch ($Action) {
         $gMax = if ($null -ne $st.Temperatures.GpuTempC.Max) { [double]$st.Temperatures.GpuTempC.Max } else { 0.0 }
         $cMax = if ($null -ne $st.Temperatures.CpuTempC.Max) { [double]$st.Temperatures.CpuTempC.Max } else { 0.0 }
         Write-StatSegs @(@("  NVIDIA dGPU    ", "White"), @(("{0,-32}" -f "(NVML Core Sensor)"), "DarkGray"), @((Format-TempTriple $st.Temperatures.GpuTempC), $(if ($gMax -ge 85) { "Red" } elseif ($gMax -ge 75) { "Yellow" } else { "Green" })))
-        Write-StatSegs @(@("  CPU / ACPI     ", "White"), @(("{0,-32}" -f "(Thermal Zone \_TZ.TZ01)"), "DarkGray"), @((Format-TempTriple $st.Temperatures.CpuTempC), $(if ($cMax -ge 90) { "Red" } elseif ($cMax -ge 78) { "Yellow" } else { "Green" })))
+        Write-StatSegs @(@("  CPU / ACPI     ", "White"), @(("{0,-32}" -f "(ACPI Thermal Zone)"), "DarkGray"), @((Format-TempTriple $st.Temperatures.CpuTempC), $(if ($cMax -ge 90) { "Red" } elseif ($cMax -ge 78) { "Yellow" } else { "Green" })))
         Write-StatLine ""
         Write-StatLine "  BATTERY & TRUE mWh DRAIN AUDIT (AC ONLINE)" "Cyan"
         Write-StatLine $sub "DarkGray"
@@ -2002,6 +2060,164 @@ switch ($Action) {
         $diagArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $scriptToRun, "-DiagnosticOnly")
         if ($Force) { $diagArgs += "-Force" }
         & $PsExe @diagArgs
+    }
+
+    { $_ -in @("ExportReport", "Report") } {
+        $repFileName = "SmbusIinFix_Report_" + (Get-Date -Format "yyyyMMdd_HHmmss") + ".txt"
+        $defaultDir  = (Get-Location).Path
+        # Never default to writing inside ACL-protected ProgramData/SystemRoot/ProgramFiles (non-admin Users are read-only there)
+        if ($defaultDir -like "$InstallDir*" -or $defaultDir -like "$env:SystemRoot*" -or $defaultDir -like "$env:ProgramFiles*") {
+            $desk = [Environment]::GetFolderPath("Desktop")
+            $defaultDir = if ($desk -and (Test-Path $desk)) { $desk } else { $env:TEMP }
+        }
+        $outPath = if ($ReportPath) { $ReportPath } else { Join-Path $defaultDir $repFileName }
+        $sb = New-Object System.Text.StringBuilder
+        $vInfo = Get-AcerNitroVariantInfo
+        $guidance = Get-SmbusModelGuidance -Variant $vInfo.Variant
+
+        $osVerTxt = "Unknown"
+        try {
+            $cv = Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -ErrorAction SilentlyContinue
+            if ($cv) {
+                $pName = [string]$cv.ProductName
+                $bNum  = 0
+                [void][int]::TryParse([string]$cv.CurrentBuildNumber, [ref]$bNum)
+                if ($bNum -ge 22000 -and $pName -match 'Windows 10') { $pName = $pName -replace 'Windows 10', 'Windows 11' }
+                $disp = if ($cv.DisplayVersion) { [string]$cv.DisplayVersion } else { [string]$cv.ReleaseId }
+                $ubr  = if ($null -ne $cv.UBR) { "." + [string]$cv.UBR } else { "" }
+                $osVerTxt = ("{0} {1} (Build {2}{3})" -f $pName, $disp, $cv.CurrentBuildNumber, $ubr).Trim()
+            }
+        } catch { }
+
+        $pawnVer = "Not Found"
+        try {
+            $pDll = Join-Path $env:ProgramFiles "PawnIO\PawnIOLib.dll"
+            if (Test-Path $pDll) {
+                $vi = (Get-Item $pDll).VersionInfo
+                $pawnVer = if ($vi.FileVersion) { "Installed ($($vi.FileVersion))" } else { "Installed" }
+            }
+        } catch { }
+
+        [void]$sb.AppendLine("==================================================================")
+        [void]$sb.AppendLine(("SmbusIinFix Diagnostic Report (v{0} | Upstream Base v{1})" -f $ScriptVersion, $UpstreamBaseVersion))
+        [void]$sb.AppendLine(("Generated UTC : {0}" -f (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ssZ")))
+        [void]$sb.AppendLine("==================================================================")
+        [void]$sb.AppendLine(("Model         : {0}" -f $vInfo.Model))
+        [void]$sb.AppendLine(("Variant       : {0}" -f $(if ($vInfo.Variant) { $vInfo.Variant } else { "UNKNOWN" })))
+        [void]$sb.AppendLine(("BaseBoard     : {0}" -f $vInfo.BaseBoard))
+        [void]$sb.AppendLine(("BIOS          : {0}" -f $vInfo.BiosVer))
+        [void]$sb.AppendLine(("Guidance      : {0} (Rec={1}, ModelMax={2})" -f $guidance.Chassis, $guidance.RecommendedProfile, $guidance.MaxSafeProfile))
+        [void]$sb.AppendLine(("Windows OS    : {0}" -f $osVerTxt))
+        [void]$sb.AppendLine(("PowerShell    : {0}" -f $PSVersionTable.PSVersion.ToString()))
+        [void]$sb.AppendLine(("PawnIO        : {0}" -f $pawnVer))
+        [void]$sb.AppendLine(("Install Dir   : Exists={0}" -f (Test-Path $InstallDir)))
+
+        $procs = @(Get-DaemonProcesses)
+        if ($procs.Count -eq 0) {
+            # Non-admin sessions cannot read SYSTEM process CommandLine via WMI -> fall back to state/PID file + Get-Process
+            $fallbackPid = 0
+            try {
+                if (Test-Path $StateFile) {
+                    $stTmp = Get-Content -Path $StateFile -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+                    if ($stTmp -and $stTmp.Pid) { $fallbackPid = [int]$stTmp.Pid }
+                }
+                if ($fallbackPid -le 0 -and (Test-Path $PidFile)) {
+                    [void][int]::TryParse((Get-Content -Path $PidFile -Raw -ErrorAction SilentlyContinue).Trim(), [ref]$fallbackPid)
+                }
+                if ($fallbackPid -gt 0) {
+                    $fp = Get-Process -Id $fallbackPid -ErrorAction SilentlyContinue
+                    if ($fp -and $fp.ProcessName -match 'powershell') { $procs = @($fp) }
+                }
+            } catch { }
+        }
+        [void]$sb.AppendLine(("Daemon Running: {0} (Count={1})" -f ($procs.Count -gt 0), $procs.Count))
+        if ($procs.Count -gt 0) {
+            foreach ($pr in $procs) {
+                try {
+                    [void]$sb.AppendLine(("  PID={0} | WS={1:N1} MB | Handles={2} | Threads={3}" -f $pr.Id, ($pr.WorkingSet64 / 1MB), $pr.HandleCount, $pr.Threads.Count))
+                } catch { }
+            }
+        }
+
+        try {
+            $tk = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+            if ($tk) {
+                [void]$sb.AppendLine(("Scheduled Task: {0} (State={1})" -f $TaskName, $tk.State))
+            } else {
+                [void]$sb.AppendLine("Scheduled Task: Not found (or requires Admin to query)")
+            }
+        } catch {
+            [void]$sb.AppendLine("Scheduled Task: Unavailable")
+        }
+
+        [void]$sb.AppendLine("")
+        [void]$sb.AppendLine("--- config.json ---")
+        if (Test-Path $ConfigPath) {
+            [void]$sb.AppendLine((Get-Content -Path $ConfigPath -Raw -ErrorAction SilentlyContinue).Trim())
+        } else { [void]$sb.AppendLine("(not found)") }
+
+        [void]$sb.AppendLine("")
+        [void]$sb.AppendLine("--- daemon_state.json ---")
+        if (Test-Path $StateFile) {
+            [void]$sb.AppendLine((Get-Content -Path $StateFile -Raw -ErrorAction SilentlyContinue).Trim())
+        } else { [void]$sb.AppendLine("(not found)") }
+
+        [void]$sb.AppendLine("")
+        [void]$sb.AppendLine("--- session_stats.json ---")
+        if (Test-Path $StatsFile) {
+            [void]$sb.AppendLine((Get-Content -Path $StatsFile -Raw -ErrorAction SilentlyContinue).Trim())
+        } else { [void]$sb.AppendLine("(not found)") }
+
+        [void]$sb.AppendLine("")
+        [void]$sb.AppendLine("--- System Event Log (Last 24h: ACPI 13/15, BugCheck, WHEA) ---")
+        try {
+            $evSince = (Get-Date).AddHours(-24)
+            $evts = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $evSince } -ErrorAction Stop |
+                Where-Object { ($_.ProviderName -eq 'ACPI' -and ($_.Id -in @(13, 15))) -or ($_.ProviderName -match 'BugCheck|WHEA') })
+            $c13 = @($evts | Where-Object { $_.ProviderName -eq 'ACPI' -and $_.Id -eq 13 }).Count
+            $c15 = @($evts | Where-Object { $_.ProviderName -eq 'ACPI' -and $_.Id -eq 15 }).Count
+            $cBc = @($evts | Where-Object { $_.ProviderName -match 'BugCheck|WHEA' }).Count
+            [void]$sb.AppendLine(("Counts (24h): ACPI_13={0}, ACPI_15={1}, BugCheck/WHEA={2}" -f $c13, $c15, $cBc))
+            foreach ($ev in ($evts | Select-Object -First 15)) {
+                $msgOne = (($ev.Message -replace '\r?\n', ' ') -replace '\s+', ' ').Trim()
+                if ($msgOne.Length -gt 120) { $msgOne = $msgOne.Substring(0, 120) + "..." }
+                [void]$sb.AppendLine(("  {0} | {1} ID={2} | {3}" -f $ev.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss"), $ev.ProviderName, $ev.Id, $msgOne))
+            }
+        } catch {
+            [void]$sb.AppendLine("(Skipped: System Event Log unavailable in this session)")
+        }
+
+        [void]$sb.AppendLine("")
+        [void]$sb.AppendLine("--- Last 25 Daemon Log Lines ---")
+        if (Test-Path $LogFile) {
+            foreach ($ln in @(Get-Content -Path $LogFile -Tail 25 -ErrorAction SilentlyContinue)) {
+                [void]$sb.AppendLine($ln)
+            }
+        } else { [void]$sb.AppendLine("(not found)") }
+
+        [void]$sb.AppendLine("")
+        [void]$sb.AppendLine("--- Last 15 CSV Telemetry Rows ---")
+        if (Test-Path $HistoryCsvFile) {
+            $hdr = Get-Content -Path $HistoryCsvFile -TotalCount 1 -ErrorAction SilentlyContinue
+            if ($hdr) { [void]$sb.AppendLine($hdr) }
+            foreach ($ln in @(Get-Content -Path $HistoryCsvFile -Tail 15 -ErrorAction SilentlyContinue)) {
+                if ($ln -ne $hdr) { [void]$sb.AppendLine($ln) }
+            }
+        } else { [void]$sb.AppendLine("(not found)") }
+
+        # Sanitize personal username / computer name before writing
+        $reportText = $sb.ToString()
+        if ($env:USERPROFILE) { $reportText = $reportText -replace [regex]::Escape($env:USERPROFILE), '<USERPROFILE>' }
+        if ($env:USERNAME)    { $reportText = $reportText -replace ('(?i)\b' + [regex]::Escape($env:USERNAME) + '\b'), '<USER>' }
+        if ($env:COMPUTERNAME){ $reportText = $reportText -replace ('(?i)\b' + [regex]::Escape($env:COMPUTERNAME) + '\b'), '<PC>' }
+
+        $parentDir = Split-Path -Parent $outPath
+        if ($parentDir -and (-not (Test-Path $parentDir))) {
+            New-Item -Path $parentDir -ItemType Directory -Force | Out-Null
+        }
+        [System.IO.File]::WriteAllText($outPath, $reportText, (New-Object System.Text.UTF8Encoding($false)))
+        Write-Output ("Diagnostic report exported (sanitized, no personal info): {0}" -f $outPath)
+        Write-Output "You can safely attach or paste this file when opening a GitHub Issue."
     }
 
     "CheckUpstream" {
